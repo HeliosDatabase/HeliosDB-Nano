@@ -1382,7 +1382,7 @@ impl<'a> BranchView<'a> {
                     .map_err(|e| Error::storage(format!("branch v get: {e}")))?
                 {
                     let opened = crate::storage::tde::open(self.engine.key_manager_ref(), &raw_val)?;
-                    let mut tuple: Tuple = bincode::deserialize(&opened)
+                    let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&opened)
                         .map_err(|e| Error::storage(format!("branch historical tuple decode: {e}")))?;
                     tuple.row_id = Some(rid);
                     if tuple.values.len() < target_width {
@@ -1718,8 +1718,7 @@ impl<'a> BranchView<'a> {
         width: usize,
     ) -> Result<Tuple> {
         let value = self.engine.decrypt_value(key, raw)?;
-        let mut tuple: Tuple =
-            bincode::deserialize(&value).map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+        let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&value)?;
         tuple.row_id = Some(row_id);
         tuple.branch_id = Some(level);
         // A row forked before an ADD/DROP COLUMN keeps its arity.
@@ -1730,8 +1729,7 @@ impl<'a> BranchView<'a> {
     /// A row value this view's transaction STAGED: plaintext (the commit batch
     /// seals it), at the arity it was staged with.
     fn decode_staged(&self, value: &[u8], row_id: u64) -> Result<Tuple> {
-        let mut tuple: Tuple =
-            bincode::deserialize(value).map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+        let mut tuple: Tuple = super::row_format_v2::decode_row_auto(value)?;
         tuple.row_id = Some(row_id);
         tuple.branch_id = Some(self.branch_id);
         Ok(tuple)
@@ -1757,8 +1755,7 @@ impl<'a> BranchView<'a> {
     /// had when it was taken (phase B4), whatever main's are now.
     fn decode_main_row(&self, table: &str, key: &[u8], raw: &[u8], row_id: u64, schema: &Schema) -> Result<Tuple> {
         let stored = self.engine.decode_stored_ref(key, raw)?;
-        let mut tuple: Tuple =
-            bincode::deserialize(&stored).map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+        let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&stored)?;
         self.shape_row(table, schema.columns.len(), &mut tuple)?;
         tuple.row_id = Some(row_id);
         tuple.branch_id = None;
@@ -3201,8 +3198,7 @@ impl<'a> BranchView<'a> {
                 };
                 let new: Option<Tuple> = plain
                     .map(|bytes| -> Result<Tuple> {
-                        let mut tuple: Tuple = bincode::deserialize(bytes)
-                            .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                        let mut tuple: Tuple = super::row_format_v2::decode_row_auto(bytes)?;
                         self.shape_row(table, width, &mut tuple)?;
                         Ok(tuple)
                     })

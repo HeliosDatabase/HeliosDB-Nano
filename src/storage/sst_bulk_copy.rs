@@ -52,21 +52,27 @@ impl Drop for SstTempFile {
 /// Keeps `(key, bincode_value)` pairs until commit/rollback purely so any intra-transaction
 /// `SELECT`, `UPDATE`, `DELETE`, `SAVEPOINT`, or fallback WAL mode can lazily materialize rows
 /// into `Transaction::insert_log` with identical MVCC/read-your-own-writes semantics.
+/// When streaming autocommit `COPY` cannot encounter intra-txn reads/savepoints and does not
+/// require commit-time materialization, `rows_kv` is omitted and `row_count` tracks the count.
 #[derive(Debug)]
 pub struct PendingSstCopy {
     pub table_name: String,
     pub sst_file: SstTempFile,
     pub first_row_id: u64,
     pub last_row_id: u64,
+    pub row_count: usize,
     pub rows_kv: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// Serialize `prepared` rows in parallel, sort by RocksDB `data:<table>:<id>` key, and write
-/// a sorted LZ4-compressed external `.sst` file into `stage_dir`.
+/// a sorted external `.sst` file into `stage_dir` using `compression`.
 pub fn build_sorted_table_sst(
     stage_dir: &Path,
     table_name: &str,
     prepared: &[(u64, Tuple)],
+    compression: crate::config::CompressionType,
+    row_format_v2: bool,
+    keep_rows_kv: bool,
 ) -> Result<(SstTempFile, Vec<(Vec<u8>, Vec<u8>)>, u64, u64)> {
     if prepared.is_empty() {
         return Err(Error::storage("Cannot build empty bulk SST file"));
@@ -89,8 +95,7 @@ pub fn build_sorted_table_sst(
             let mut key = Vec::with_capacity(prefix_bytes.len() + id_str.len());
             key.extend_from_slice(prefix_bytes);
             key.extend_from_slice(id_str.as_bytes());
-            let val = bincode::serialize(tuple)
-                .map_err(|e| Error::storage(format!("Failed to serialize tuple for SST: {e}")))?;
+            let val = super::row_format_v2::encode_row_for_storage(tuple, row_format_v2)?;
             Ok((key, val))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -99,7 +104,12 @@ pub fn build_sorted_table_sst(
 
     let sst_file = SstTempFile::new(stage_dir);
     let mut opts = rocksdb::Options::default();
-    opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
+    let db_compression = match compression {
+        crate::config::CompressionType::None => rocksdb::DBCompressionType::None,
+        crate::config::CompressionType::Lz4 => rocksdb::DBCompressionType::Lz4,
+        crate::config::CompressionType::Zstd => rocksdb::DBCompressionType::Zstd,
+    };
+    opts.set_compression_type(db_compression);
     opts.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(5));
     opts.set_block_based_table_factory(&super::StorageEngine::build_oltp_block_options(None));
     let mut writer = rocksdb::SstFileWriter::create(&opts);
@@ -126,7 +136,8 @@ pub fn build_sorted_table_sst(
         .finish()
         .map_err(|e| Error::storage(format!("Failed to finish SST file: {e}")))?;
 
-    Ok((sst_file, rows_kv, first_row_id, last_row_id))
+    let retained_kv = if keep_rows_kv { rows_kv } else { Vec::new() };
+    Ok((sst_file, retained_kv, first_row_id, last_row_id))
 }
 
 /// Move and ingest a completed external `.sst` file into RocksDB atomically.

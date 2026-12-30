@@ -21,6 +21,8 @@ use std::str::FromStr;
 
 pub type ItemMap = Map<String, JsonValue>;
 
+const MAX_EXPR_DEPTH: usize = 64;
+
 /// Error returned by expression parsing or evaluation.
 #[derive(Debug, Clone)]
 pub struct ExprError {
@@ -36,8 +38,8 @@ impl ExprError {
         }
     }
 
-    fn too_deep() -> Self {
-        Self::validation("The expression is nested too deeply")
+    pub fn too_deep() -> Self {
+        Self::validation("The expression is nested too deeply (exceeds maximum nesting depth)")
     }
 
     /// An expression with more brackets inside each other than can be read.
@@ -447,12 +449,23 @@ fn tokenize_cond(input: &str) -> Result<Vec<Tok>, ExprError> {
 struct CondParser<'a> {
     toks: &'a [Tok],
     pos: usize,
+    depth: usize,
     item: &'a ItemMap,
     names: &'a HashMap<String, String>,
     values: &'a HashMap<String, JsonValue>,
 }
 
 impl<'a> CondParser<'a> {
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, ExprError>) -> Result<T, ExprError> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Err(ExprError::too_deep());
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
     fn peek(&self) -> Option<&'a Tok> {
         self.toks.get(self.pos)
     }
@@ -492,7 +505,7 @@ impl<'a> CondParser<'a> {
         ExprError::check_depth()?;
         if self.expect_ident_kw("NOT") {
             self.next();
-            return Ok(!self.parse_not()?);
+            return Ok(!self.with_depth(Self::parse_not)?);
         }
         self.parse_primary()
     }
@@ -500,7 +513,7 @@ impl<'a> CondParser<'a> {
     fn parse_primary(&mut self) -> Result<bool, ExprError> {
         if matches!(self.peek(), Some(Tok::LParen)) {
             self.next();
-            let res = self.parse_or()?;
+            let res = self.with_depth(Self::parse_or)?;
             if !matches!(self.next(), Some(Tok::RParen)) {
                 return Err(ExprError::validation("Expected ')' in expression"));
             }
@@ -675,7 +688,7 @@ impl<'a> CondParser<'a> {
         };
         if word.eq_ignore_ascii_case("size") && matches!(self.peek(), Some(Tok::LParen)) {
             self.next();
-            let arg = self.parse_operand()?;
+            let arg = self.with_depth(Self::parse_operand)?;
             self.expect_rparen()?;
             let sz = arg.as_ref().map_or(0usize, attr_size);
             return Ok(Some(json!({ "N": sz.to_string() })));
@@ -750,6 +763,7 @@ pub fn eval_condition(
     let mut parser = CondParser {
         toks: &toks,
         pos: 0,
+        depth: 0,
         item,
         names,
         values,
@@ -812,7 +826,7 @@ pub fn apply_update_expression(
                     if let Some(PathSegment::Key(root)) = segs.first() {
                         touched.insert(root.clone());
                     }
-                    let val = eval_update_value(rhs_raw.trim(), item, names, values)?;
+                    let val = eval_update_value(rhs_raw.trim(), item, names, values, 0)?;
                     set_path(item, &segs, val)?;
                 }
             }
@@ -962,13 +976,17 @@ fn eval_update_value(
     item: &ItemMap,
     names: &HashMap<String, String>,
     values: &HashMap<String, JsonValue>,
+    depth: usize,
 ) -> Result<JsonValue, ExprError> {
+    if depth >= MAX_EXPR_DEPTH {
+        return Err(ExprError::too_deep());
+    }
     ExprError::check_depth()?;
     let s = raw.trim();
     // Check top-level '+' or '-' arithmetic
     if let Some((lhs_s, op, rhs_s)) = split_top_level_arith(s) {
-        let lhs = eval_update_value(lhs_s, item, names, values)?;
-        let rhs = eval_update_value(rhs_s, item, names, values)?;
+        let lhs = eval_update_value(lhs_s, item, names, values, depth + 1)?;
+        let rhs = eval_update_value(rhs_s, item, names, values, depth + 1)?;
         let a = parse_decimal(&lhs).ok_or_else(|| ExprError::validation("Arithmetic operand is not a number (N)"))?;
         let b = parse_decimal(&rhs).ok_or_else(|| ExprError::validation("Arithmetic operand is not a number (N)"))?;
         let res = if op == '+' { a + b } else { a - b };
@@ -987,11 +1005,11 @@ fn eval_update_value(
                 if let Some(existing) = get_path(item, &segs) {
                     return Ok(existing.clone());
                 }
-                return eval_update_value(d_raw, item, names, values);
+                return eval_update_value(d_raw, item, names, values, depth + 1);
             }
             if fn_name == "list_append" && args.len() == 2 {
-                let a = eval_update_value(args.first().map(String::as_str).unwrap_or(""), item, names, values)?;
-                let b = eval_update_value(args.get(1).map(String::as_str).unwrap_or(""), item, names, values)?;
+                let a = eval_update_value(args.first().map(String::as_str).unwrap_or(""), item, names, values, depth + 1)?;
+                let b = eval_update_value(args.get(1).map(String::as_str).unwrap_or(""), item, names, values, depth + 1)?;
                 let mut list = a
                     .get("L")
                     .and_then(JsonValue::as_array)

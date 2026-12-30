@@ -331,7 +331,10 @@ impl LoopCompiler {
         }
         let sql = format!("SELECT {text}");
         let dialect = crate::sql::pg_dialect::PgDialect;
-        let mut stmts = crate::sql::stmt_depth::parse_sql(&dialect, &sql).ok()?;
+        crate::sql::parser::check_sql_lexical_depth(&sql).ok()?;
+        let stmts = crate::sql::parser::SafeStatements(crate::sql::stmt_depth::parse_sql(&dialect, &sql).ok()?);
+        crate::sql::parser::check_statements_expr_depth(&stmts.0).ok()?;
+        let mut stmts = stmts.into_inner();
         let stmt = stmts.pop()?;
         if !stmts.is_empty() {
             return None;

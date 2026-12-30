@@ -279,7 +279,7 @@ ok:1	SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID\n					 FROM wp_posts \n					 WHERE 
 ok:1	SELECT FOUND_ROWS()
 ok:1	SELECT wp_posts.* FROM wp_posts WHERE ID IN (1)
 ok:0	SELECT post_id, meta_key, meta_value FROM wp_postmeta WHERE post_id IN (1) ORDER BY meta_id ASC
-gap:1	SELECT DISTINCT t.term_id, tr.object_id\n			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n			 WHERE tt.taxonomy IN ('category', 'post_tag', 'post_format') AND tr.object_id IN (1)\n			 ORDER BY t.name ASC
+ok:1	SELECT DISTINCT t.term_id, tr.object_id\n			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n			 WHERE tt.taxonomy IN ('category', 'post_tag', 'post_format') AND tr.object_id IN (1)\n			 ORDER BY t.name ASC
 ok:0	SELECT DISTINCT t.term_id, tr.object_id\n			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n			 WHERE tt.taxonomy IN ('category', 'post_tag', 'post_format') AND tr.object_id IN (0)\n			 ORDER BY t.name ASC
 ok:0	SELECT post_id, meta_key, meta_value FROM wp_postmeta WHERE post_id IN (0) ORDER BY meta_id ASC
 ok:0	SELECT  t.term_id\n			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n			 WHERE tt.taxonomy IN ('wp_theme') AND t.name IN ('twentytwentyfive')\n			 \n			 LIMIT 1
@@ -293,7 +293,7 @@ ok:0	SELECT   wp_posts.*\n					 FROM wp_posts \n					 WHERE 1=1  AND wp_posts.po
 ok:0	SELECT post_name FROM wp_posts WHERE post_name = 'navigation' AND post_type = 'wp_navigation' AND ID != 0 LIMIT 1
 ok:1	INSERT INTO `wp_posts` (`post_author`, `post_date`, `post_date_gmt`, `post_content`, `post_content_filtered`, `post_title`, `post_excerpt`, `post_status`, `post_type`, `comment_status`, `ping_status`, `post_password`, `post_name`, `to_ping`, `pinged`, `post_modified`, `post_modified_gmt`, `post_parent`, `menu_order`, `post_mime_type`, `guid`) VALUES (0, '2026-11-25 14:05:14', '2026-11-25 14:05:14', '<!-- wp:page-list /-->', '', 'Navigation', '', 'publish', 'wp_navigation', 'closed', 'closed', '', 'navigation', '', '', '2026-11-25 14:05:14', '2026-11-25 14:05:14', 0, 0, '', '')
 ok:1	SELECT * FROM wp_posts WHERE ID = 4 LIMIT 1
-gap:0	UPDATE `wp_posts` SET `guid` = '' WHERE `ID` = 4
+ok:0	UPDATE `wp_posts` SET `guid` = '' WHERE `ID` = 4
 ok:0	SELECT autoload FROM wp_options WHERE option_name = '_transient_is_multi_author'
 ok:1	SELECT wp_posts.* FROM wp_posts WHERE ID IN (4)
 ok:1	SELECT   wp_posts.*\n					 FROM wp_posts \n					 WHERE 1=1  AND wp_posts.post_type = 'page' AND ((wp_posts.post_status = 'publish'))\n					 \n					 ORDER BY wp_posts.menu_order ASC, wp_posts.post_title ASC
@@ -304,7 +304,7 @@ ok:0	SELECT   wp_posts.ID\n					 FROM wp_posts \n					 WHERE 1=1  AND wp_posts.p
 ok:1	SELECT * FROM wp_users WHERE ID IN (1)
 ok:1	SELECT   wp_posts.*\n					 FROM wp_posts \n					 WHERE 1=1  AND wp_posts.ID = 2 AND wp_posts.post_type = 'page'\n					 \n					 ORDER BY wp_posts.post_date DESC
 ok:0	SELECT   wp_posts.ID\n					 FROM wp_posts \n					 WHERE 1=1  AND wp_posts.post_name IN ('page') AND ( \n  0 = 1\n) AND wp_posts.post_type = 'wp_template' AND ((wp_posts.post_status = 'publish'))\n					 GROUP BY wp_posts.ID\n					 ORDER BY wp_posts.post_date DESC\n					 LIMIT 0, 1
-gap:1	SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID\n					 FROM wp_posts \n					 WHERE 1=1  AND (((wp_posts.post_title LIKE '%hello%') OR (wp_posts.post_excerpt LIKE '%hello%') OR (wp_posts.post_content LIKE '%hello%')))  AND (wp_posts.post_password = '')  AND ((wp_posts.post_type = 'attachment' AND (wp_posts.post_status = 'publish')) OR (wp_posts.post_type = 'page' AND (wp_posts.post_status = 'publish')) OR (wp_posts.post_type = 'post' AND (wp_posts.post_status = 'publish')))\n					 \n					 ORDER BY wp_posts.post_title LIKE '%hello%' DESC, wp_posts.post_date DESC\n					 LIMIT 0, 10
+ok:1	SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID\n					 FROM wp_posts \n					 WHERE 1=1  AND (((wp_posts.post_title LIKE '%hello%') OR (wp_posts.post_excerpt LIKE '%hello%') OR (wp_posts.post_content LIKE '%hello%')))  AND (wp_posts.post_password = '')  AND ((wp_posts.post_type = 'attachment' AND (wp_posts.post_status = 'publish')) OR (wp_posts.post_type = 'page' AND (wp_posts.post_status = 'publish')) OR (wp_posts.post_type = 'post' AND (wp_posts.post_status = 'publish')))\n					 \n					 ORDER BY wp_posts.post_title LIKE '%hello%' DESC, wp_posts.post_date DESC\n					 LIMIT 0, 10
 ok:0	SELECT   wp_posts.ID\n					 FROM wp_posts \n					 WHERE 1=1  AND wp_posts.post_name IN ('search') AND ( \n  0 = 1\n) AND wp_posts.post_type = 'wp_template' AND ((wp_posts.post_status = 'publish'))\n					 GROUP BY wp_posts.ID\n					 ORDER BY wp_posts.post_date DESC\n					 LIMIT 0, 1
 ok:1	SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID\n					 FROM wp_posts \n					 WHERE 1=1  AND YEAR(wp_posts.post_date)=2026 AND MONTH(wp_posts.post_date)=11 AND ((wp_posts.post_type = 'post' AND (wp_posts.post_status = 'publish')))\n					 \n					 ORDER BY wp_posts.post_date DESC\n					 LIMIT 0, 10
 ok:0	SELECT   wp_posts.ID\n					 FROM wp_posts \n					 WHERE 1=1  AND wp_posts.post_name IN ('date') AND ( \n  0 = 1\n) AND wp_posts.post_type = 'wp_template' AND ((wp_posts.post_status = 'publish'))\n					 GROUP BY wp_posts.ID\n					 ORDER BY wp_posts.post_date DESC\n					 LIMIT 0, 1
@@ -314,7 +314,7 @@ ok:1	SELECT  t.term_id\n			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS t
 ok:1	SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_id IN (1)
 ok:1	INSERT INTO `wp_options` (`option_name`, `option_value`, `autoload`) VALUES ('category_children', 'a:0:{}', 'auto') ON DUPLICATE KEY UPDATE `option_name` = VALUES(`option_name`), `option_value` = VALUES(`option_value`), `autoload` = VALUES(`autoload`)
 ok:1	SELECT  t.term_id\n			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id\n			 WHERE tt.taxonomy IN ('category') AND t.term_id IN ( 1 )
-gap:1	SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID\n					 FROM wp_posts  LEFT JOIN wp_term_relationships ON (wp_posts.ID = wp_term_relationships.object_id)\n					 WHERE 1=1  AND ( \n  wp_term_relationships.term_taxonomy_id IN (1)\n) AND ((wp_posts.post_type = 'post' AND (wp_posts.post_status = 'publish')))\n					 GROUP BY wp_posts.ID\n					 ORDER BY wp_posts.post_date DESC\n					 LIMIT 0, 10
+ok:1	SELECT SQL_CALC_FOUND_ROWS  wp_posts.ID\n					 FROM wp_posts  LEFT JOIN wp_term_relationships ON (wp_posts.ID = wp_term_relationships.object_id)\n					 WHERE 1=1  AND ( \n  wp_term_relationships.term_taxonomy_id IN (1)\n) AND ((wp_posts.post_type = 'post' AND (wp_posts.post_status = 'publish')))\n					 GROUP BY wp_posts.ID\n					 ORDER BY wp_posts.post_date DESC\n					 LIMIT 0, 10
 ok:0	SELECT   wp_posts.ID\n					 FROM wp_posts \n					 WHERE 1=1  AND wp_posts.post_name IN ('category','category-1','category-uncategorized') AND ( \n  0 = 1\n) AND wp_posts.post_type = 'wp_template' AND ((wp_posts.post_status = 'publish'))\n					 GROUP BY wp_posts.ID\n					 ORDER BY wp_posts.post_date DESC\n					 LIMIT 0, 3
 ok:1	SELECT post_modified_gmt FROM wp_posts WHERE post_status = 'publish' AND post_type IN ('post', 'page', 'attachment') ORDER BY post_modified_gmt DESC LIMIT 1
 ok:1	SELECT post_date_gmt FROM wp_posts WHERE post_status = 'publish' AND post_type IN ('post', 'page', 'attachment') ORDER BY post_date_gmt DESC LIMIT 1
@@ -333,7 +333,7 @@ ok:1	INSERT INTO `wp_term_relationships` (`object_id`, `term_taxonomy_id`) VALUE
 ok:1	SELECT COUNT(*) FROM wp_term_relationships, wp_posts WHERE wp_posts.ID = wp_term_relationships.object_id AND post_status IN ('publish') AND post_type IN ('post') AND term_taxonomy_id = 1
 ok:1	UPDATE `wp_term_taxonomy` SET `count` = 2 WHERE `term_taxonomy_id` = 1
 ok:1	SELECT term_id, taxonomy FROM wp_term_taxonomy WHERE term_taxonomy_id IN (1)
-gap:0	UPDATE `wp_posts` SET `guid` = '' WHERE `ID` = 5
+ok:0	UPDATE `wp_posts` SET `guid` = '' WHERE `ID` = 5
 ok:0	UPDATE `wp_posts` SET `guid` = '' WHERE `ID` = 0
 ok:1	SELECT 1 as test FROM wp_posts WHERE post_type = 'post' AND post_status = 'publish' LIMIT 1
 ok:0	SELECT option_value FROM wp_options WHERE option_name = 'wp_calendar_block_has_published_posts' LIMIT 1
@@ -344,7 +344,7 @@ ok:0	SELECT   wp_posts.*\n					 FROM wp_posts \n					 WHERE 1=1  AND wp_posts.po
 ok:0	SELECT post_name FROM wp_posts WHERE post_name = 'conformance-page' AND post_type IN ( 'page', 'attachment' ) AND ID != 0 AND post_parent = 0 LIMIT 1
 ok:1	INSERT INTO `wp_posts` (`post_author`, `post_date`, `post_date_gmt`, `post_content`, `post_content_filtered`, `post_title`, `post_excerpt`, `post_status`, `post_type`, `comment_status`, `ping_status`, `post_password`, `post_name`, `to_ping`, `pinged`, `post_modified`, `post_modified_gmt`, `post_parent`, `menu_order`, `post_mime_type`, `guid`) VALUES (0, '2026-11-25 14:05:52', '2026-11-25 14:05:52', '', '', 'Conformance page', '', 'publish', 'page', 'closed', 'closed', '', 'conformance-page', '', '', '2026-11-25 14:05:52', '2026-11-25 14:05:52', 0, 0, '', '')
 ok:1	SELECT * FROM wp_posts WHERE ID = 6 LIMIT 1
-gap:0	UPDATE `wp_posts` SET `guid` = '' WHERE `ID` = 6
+ok:0	UPDATE `wp_posts` SET `guid` = '' WHERE `ID` = 6
 ok:0	SELECT option_value FROM wp_options WHERE option_name = 'nav_menu_options' LIMIT 1
 ok:1	INSERT INTO `wp_comments` (`comment_post_ID`, `comment_author_IP`, `comment_author`, `comment_author_email`, `comment_author_url`, `comment_date`, `comment_date_gmt`, `comment_content`, `comment_karma`, `comment_approved`, `comment_agent`, `comment_type`, `comment_parent`, `user_id`) VALUES (1, '', 'nano', '', '', '2026-11-25 14:05:54', '2026-11-25 14:05:54', 'A comment', 0, '1', '', 'comment', 0, 0)
 ok:1	SELECT COUNT(*) FROM wp_comments WHERE comment_post_ID = 1 AND comment_approved = '1' AND comment_type != 'note'
@@ -390,4 +390,4 @@ ok:0	SELECT * FROM wp_postmeta WHERE post_id = 0
 ok:0	SELECT * FROM wp_comments WHERE comment_post_ID = 0 AND comment_approved <> 'spam'
 ok:2	SELECT wp_posts.* FROM wp_posts WHERE ID IN (5,1)
 ok:0	SELECT post_id, meta_key, meta_value FROM wp_postmeta WHERE post_id IN (5,1) ORDER BY meta_id ASC
-gap:2	SELECT DISTINCT t.term_id, tr.object_id\n			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n			 WHERE tt.taxonomy IN ('category', 'post_tag', 'post_format') AND tr.object_id IN (5, 1)\n			 ORDER BY t.name ASC
+ok:2	SELECT DISTINCT t.term_id, tr.object_id\n			 FROM wp_terms AS t  INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id INNER JOIN wp_term_relationships AS tr ON tr.term_taxonomy_id = tt.term_taxonomy_id\n			 WHERE tt.taxonomy IN ('category', 'post_tag', 'post_format') AND tr.object_id IN (5, 1)\n			 ORDER BY t.name ASC

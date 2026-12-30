@@ -501,17 +501,26 @@ impl TableZoneMap {
         matching
     }
 
-    /// Build zone maps from existing tuples
+    /// Build zone maps from existing tuples (keyed consistently by `tuple.row_id`
+    /// when present, falling back to positional index only if `row_id` is absent).
     pub fn build_from_tuples(&mut self, tuples: &[crate::Tuple], schema: &crate::Schema) {
-        for (row_id, tuple) in tuples.iter().enumerate() {
+        self.blocks.clear();
+        self.stats.total_blocks = 0;
+        for (idx, tuple) in tuples.iter().enumerate() {
+            let row_id = tuple.row_id.unwrap_or(idx as u64);
             let values: Vec<(String, Value)> = schema
                 .columns
                 .iter()
                 .zip(tuple.values.iter())
                 .map(|(col, val)| (col.name.clone(), val.clone()))
                 .collect();
-            self.add_row(row_id as u64, &values);
+            self.add_row(row_id, &values);
         }
+    }
+
+    /// Configured block size (rows per zone-map block).
+    pub fn block_size(&self) -> usize {
+        self.block_size
     }
 
     /// Get blocks that might match a BETWEEN predicate

@@ -2633,7 +2633,255 @@ impl PhysicalOperator for HashJoinOperator {
     }
 }
 
+/// Handle LATERAL Join logical plan node (out-of-line to keep `handle_join` frames tiny).
+#[inline(never)]
+fn handle_lateral_join(
+    executor: &mut Executor,
+    left: &crate::sql::LogicalPlan,
+    right: &crate::sql::LogicalPlan,
+    join_type: &crate::sql::JoinType,
+    on: &Option<crate::sql::LogicalExpr>,
+    memory_limit: usize,
+) -> Result<Box<dyn PhysicalOperator>> {
+    if matches!(join_type, crate::sql::JoinType::Right | crate::sql::JoinType::Full) {
+        return Err(Error::sql_state(
+            "0A000",
+            "The combining JOIN type must be INNER or LEFT for a LATERAL reference",
+        ));
+    }
+    let mut left_op = executor.plan_to_operator(left)?;
+    let left_schema = left_op.schema();
+    let right_schema = right.schema();
+    let right_col_count = right_schema.columns.len();
+
+    let mut combined_columns = Vec::with_capacity(left_schema.columns.len() + right_col_count);
+    for col in &left_schema.columns {
+        combined_columns.push(col.clone());
+    }
+    for col in &right_schema.columns {
+        let mut c = col.clone();
+        if matches!(join_type, crate::sql::JoinType::Left) {
+            c.nullable = true;
+        }
+        combined_columns.push(c);
+    }
+    let output_schema = Arc::new(Schema {
+        columns: combined_columns,
+    });
+    let cond_eval =
+        crate::sql::Evaluator::with_parameters(Arc::clone(&output_schema), executor.parameters().to_vec());
+    let timeout_ctx = executor.timeout_ctx();
+
+    let mut out_rows: Vec<Tuple> = Vec::new();
+    let mut total_bytes: usize = 0;
+
+    while let Some(left_tuple) = left_op.next()? {
+        if let Some(ref tc) = timeout_ctx {
+            tc.check_timeout()?;
+        }
+        let right_rows = executor.execute_lateral_right(right, &left_schema, &left_tuple)?;
+        let mut matched = false;
+
+        for right_tuple in right_rows {
+            let mut vals = Vec::with_capacity(left_tuple.values.len() + right_tuple.values.len());
+            vals.extend(left_tuple.values.iter().cloned());
+            vals.extend(right_tuple.values.into_iter());
+            let candidate = Tuple::new(vals);
+
+            let passes = match on {
+                None => true,
+                Some(cond) => matches!(cond_eval.evaluate(cond, &candidate)?, crate::Value::Boolean(true)),
+            };
+            if passes {
+                matched = true;
+                total_bytes = total_bytes.saturating_add(HashJoinOperator::estimate_tuple_size(&candidate));
+                if total_bytes > memory_limit {
+                    return Err(join_memory_limit_exceeded(memory_limit));
+                }
+                out_rows.push(candidate);
+            }
+        }
+
+        if !matched && matches!(join_type, crate::sql::JoinType::Left) {
+            let mut vals = Vec::with_capacity(left_tuple.values.len() + right_col_count);
+            vals.extend(left_tuple.values.into_iter());
+            vals.resize(vals.len() + right_col_count, crate::Value::Null);
+            out_rows.push(Tuple::new(vals));
+        }
+    }
+
+    Ok(Box::new(super::scan::MaterializedOperator::new(
+        out_rows,
+        output_schema,
+    )))
+}
+
+#[derive(Copy, Clone)]
+enum CachedRowEstimate {
+    Uncomputed,
+    Computed(Option<usize>),
+}
+
+impl CachedRowEstimate {
+    fn get_or_insert_with(&mut self, f: impl FnOnce() -> Option<usize>) -> Option<usize> {
+        match *self {
+            Self::Uncomputed => {
+                let v = f();
+                *self = Self::Computed(v);
+                v
+            }
+            Self::Computed(v) => v,
+        }
+    }
+}
+
+#[inline(never)]
+fn try_inlj_paths(
+    executor: &mut Executor,
+    left: &crate::sql::LogicalPlan,
+    right: &crate::sql::LogicalPlan,
+    join_type: &crate::sql::JoinType,
+    condition: &crate::sql::LogicalExpr,
+    left_rows_opt: &mut CachedRowEstimate,
+    right_rows_opt: &mut CachedRowEstimate,
+) -> Result<Option<Box<dyn PhysicalOperator>>> {
+    let is_equi = extract_equi_columns(condition).is_some();
+    if is_equi
+        && matches!(join_type, crate::sql::JoinType::Inner | crate::sql::JoinType::Left)
+        && is_plain_scan_like(right)
+    {
+        let probe_rows = estimate_index_nested_loop_probe_rows(executor, left);
+        let fast_inlj = probe_rows.is_some_and(|l| !inlj_disabled() && l <= 128);
+        let try_inlj = if fast_inlj {
+            true
+        } else {
+            let lr = left_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, left));
+            let rr = right_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, right));
+            should_try_index_nested_loop_join(probe_rows.or(lr), rr)
+        };
+        if try_inlj {
+            if let Some(join_op) = try_index_nested_loop_join(executor, left, right, join_type, condition)? {
+                return Ok(Some(join_op));
+            }
+        }
+    }
+    if is_equi && matches!(join_type, crate::sql::JoinType::Inner) && is_plain_scan_like(left) {
+        let lr = left_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, left));
+        let rr = right_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, right));
+        let inlj_right_rows = estimate_index_nested_loop_probe_rows(executor, right).or(rr);
+        let allow_commuted = should_try_index_nested_loop_join(inlj_right_rows, lr)
+            || (scan_is_materialized_cte(executor, right) && inlj_right_rows.is_some_and(|r| r <= 256));
+        if allow_commuted {
+            if let Some(join_op) =
+                try_commuted_inner_index_nested_loop_join(executor, left, right, join_type, condition)?
+            {
+                return Ok(Some(join_op));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[inline(never)]
+fn build_cross_join(
+    executor: &Executor,
+    left_op: Box<dyn PhysicalOperator>,
+    right_op: Box<dyn PhysicalOperator>,
+    join_type: &crate::sql::JoinType,
+    memory_limit: usize,
+    timeout_ctx: Option<TimeoutContext>,
+) -> Result<Box<dyn PhysicalOperator>> {
+    Ok(Box::new(HashJoinOperator::with_memory_limit(
+        left_op,
+        right_op,
+        join_type.clone(),
+        None,
+        executor.parameters().to_vec(),
+        HashJoinBuildSide::Right,
+        memory_limit,
+        timeout_ctx,
+    )?))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn build_non_lateral_join_with_on(
+    executor: &mut Executor,
+    left_op: Box<dyn PhysicalOperator>,
+    right_op: Box<dyn PhysicalOperator>,
+    join_type: &crate::sql::JoinType,
+    condition: &crate::sql::LogicalExpr,
+    build_left_for_inner: bool,
+    memory_limit: usize,
+    timeout_ctx: Option<TimeoutContext>,
+) -> Result<Box<dyn PhysicalOperator>> {
+    let condition = executor.materialize_join_subqueries(condition)?;
+    let left_schema = left_op.schema();
+    let right_schema = right_op.schema();
+    let condition_plan = plan_join_condition(&condition, &left_schema, &right_schema);
+
+    if join_condition_needs_nested_loop(&condition_plan, join_type) {
+        return Ok(Box::new(NestedLoopJoinOperator::with_memory_limit(
+            left_op,
+            right_op,
+            join_type.clone(),
+            Some(condition),
+            executor.parameters().to_vec(),
+            memory_limit,
+            timeout_ctx,
+        )?));
+    }
+
+    let JoinConditionPlan {
+        equi,
+        residual,
+        direct_key_indices,
+        bound_key_pairs,
+    } = condition_plan;
+    let equi = equi.ok_or_else(|| Error::query_execution("hash join planned with no key"))?;
+
+    let residual_inside_join = residual.is_some() && matches!(join_type, crate::sql::JoinType::Left);
+    let (pair_residual, post_join_residual) = if residual_inside_join {
+        (residual, None)
+    } else {
+        (None, residual)
+    };
+    let keys = PreboundJoinKeys {
+        direct_key_indices,
+        bound_key_pairs,
+        keys_cover_condition: true,
+    };
+
+    let mut join_op: Box<dyn PhysicalOperator> = Box::new(HashJoinOperator::new_with_keys(
+        left_op,
+        right_op,
+        join_type.clone(),
+        Some(equi),
+        pair_residual,
+        executor.parameters().to_vec(),
+        keys,
+        if build_left_for_inner {
+            HashJoinBuildSide::Left
+        } else {
+            HashJoinBuildSide::Right
+        },
+        memory_limit,
+        timeout_ctx,
+    )?);
+
+    if let Some(residual) = post_join_residual {
+        join_op = Box::new(super::filter::FilterOperator::new(
+            join_op,
+            residual,
+            executor.parameters().to_vec(),
+        ));
+    }
+
+    Ok(join_op)
+}
+
 /// Handle Join logical plan node
+#[inline(never)]
 pub(super) fn handle_join(
     executor: &mut Executor,
     left: &crate::sql::LogicalPlan,
@@ -2642,134 +2890,31 @@ pub(super) fn handle_join(
     on: &Option<crate::sql::LogicalExpr>,
     lateral: bool,
 ) -> Result<Box<dyn PhysicalOperator>> {
-    // sprinter `f469f178aa29`: the materialization cap belongs to the DATABASE
-    // this statement is running against, not to whichever database opened last
-    // in this process. Resolved once per join, from the executor's own engine;
-    // the borrow ends with this statement, so the `&mut executor` calls below
-    // are unaffected.
     let memory_limit = join_memory_limit_for(executor.storage());
 
-    // LATERAL joins evaluate the right side per left row, binding free outer
-    // column references from the current left row into `right`.
     if lateral {
-        if matches!(join_type, crate::sql::JoinType::Right | crate::sql::JoinType::Full) {
-            return Err(Error::sql_state(
-                "0A000",
-                "The combining JOIN type must be INNER or LEFT for a LATERAL reference",
-            ));
-        }
-        let mut left_op = executor.plan_to_operator(left)?;
-        let left_schema = left_op.schema();
-        let right_schema = right.schema();
-        let right_col_count = right_schema.columns.len();
-
-        let mut combined_columns = Vec::with_capacity(left_schema.columns.len() + right_col_count);
-        for col in &left_schema.columns {
-            combined_columns.push(col.clone());
-        }
-        for col in &right_schema.columns {
-            let mut c = col.clone();
-            if matches!(join_type, crate::sql::JoinType::Left) {
-                c.nullable = true;
-            }
-            combined_columns.push(c);
-        }
-        let output_schema = Arc::new(Schema {
-            columns: combined_columns,
-        });
-        let cond_eval =
-            crate::sql::Evaluator::with_parameters(Arc::clone(&output_schema), executor.parameters().to_vec());
-        let timeout_ctx = executor.timeout_ctx();
-
-        let mut out_rows: Vec<Tuple> = Vec::new();
-        let mut total_bytes: usize = 0;
-
-        while let Some(left_tuple) = left_op.next()? {
-            if let Some(ref tc) = timeout_ctx {
-                tc.check_timeout()?;
-            }
-            let right_rows = executor.execute_lateral_right(right, &left_schema, &left_tuple)?;
-            let mut matched = false;
-
-            for right_tuple in right_rows {
-                let mut vals = Vec::with_capacity(left_tuple.values.len() + right_tuple.values.len());
-                vals.extend(left_tuple.values.iter().cloned());
-                vals.extend(right_tuple.values.into_iter());
-                let candidate = Tuple::new(vals);
-
-                let passes = match on {
-                    None => true,
-                    Some(cond) => matches!(cond_eval.evaluate(cond, &candidate)?, crate::Value::Boolean(true)),
-                };
-                if passes {
-                    matched = true;
-                    total_bytes = total_bytes.saturating_add(HashJoinOperator::estimate_tuple_size(&candidate));
-                    if total_bytes > memory_limit {
-                        return Err(join_memory_limit_exceeded(memory_limit));
-                    }
-                    out_rows.push(candidate);
-                }
-            }
-
-            if !matched && matches!(join_type, crate::sql::JoinType::Left) {
-                let mut vals = Vec::with_capacity(left_tuple.values.len() + right_col_count);
-                vals.extend(left_tuple.values.into_iter());
-                vals.resize(vals.len() + right_col_count, crate::Value::Null);
-                out_rows.push(Tuple::new(vals));
-            }
-        }
-
-        return Ok(Box::new(super::scan::MaterializedOperator::new(
-            out_rows,
-            output_schema,
-        )));
+        return handle_lateral_join(executor, left, right, join_type, on, memory_limit);
     }
 
-    let mut left_rows_opt: Option<Option<usize>> = None;
-    let mut right_rows_opt: Option<Option<usize>> = None;
+    let mut left_rows_opt = CachedRowEstimate::Uncomputed;
+    let mut right_rows_opt = CachedRowEstimate::Uncomputed;
 
     if let Some(condition) = on {
-        let is_equi = extract_equi_columns(condition).is_some();
-        if is_equi
-            && matches!(join_type, crate::sql::JoinType::Inner | crate::sql::JoinType::Left)
-            && is_plain_scan_like(right)
-        {
-            let probe_rows = estimate_index_nested_loop_probe_rows(executor, left);
-            let fast_inlj = probe_rows.is_some_and(|l| !inlj_disabled() && l <= 128);
-            let try_inlj = if fast_inlj {
-                true
-            } else {
-                let lr = *left_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, left));
-                let rr = *right_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, right));
-                should_try_index_nested_loop_join(probe_rows.or(lr), rr)
-            };
-            if try_inlj {
-                if let Some(join_op) = try_index_nested_loop_join(executor, left, right, join_type, condition)? {
-                    return Ok(join_op);
-                }
-            }
-        }
-        if is_equi && matches!(join_type, crate::sql::JoinType::Inner) && is_plain_scan_like(left) {
-            let lr = *left_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, left));
-            let rr = *right_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, right));
-            let inlj_right_rows = estimate_index_nested_loop_probe_rows(executor, right).or(rr);
-            let allow_commuted = should_try_index_nested_loop_join(inlj_right_rows, lr)
-                || (scan_is_materialized_cte(executor, right) && inlj_right_rows.is_some_and(|r| r <= 256));
-            if allow_commuted {
-                if let Some(join_op) =
-                    try_commuted_inner_index_nested_loop_join(executor, left, right, join_type, condition)?
-                {
-                    return Ok(join_op);
-                }
-            }
+        if let Some(join_op) = try_inlj_paths(
+            executor,
+            left,
+            right,
+            join_type,
+            condition,
+            &mut left_rows_opt,
+            &mut right_rows_opt,
+        )? {
+            return Ok(join_op);
         }
     }
 
-    let left_rows = *left_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, left));
-    let right_rows = *right_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, right));
-    // Diagnostic kill switch for A/B perf runs. Build left only when it is
-    // much smaller; otherwise keep the left side as the probe stream, which is
-    // faster for common filtered one-to-many joins.
+    let left_rows = left_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, left));
+    let right_rows = right_rows_opt.get_or_insert_with(|| estimate_hash_join_rows(executor, right));
     let build_left_for_inner = matches!(join_type, crate::sql::JoinType::Inner)
         && !hashjoin_build_right_forced()
         && should_build_left_for_inner(left_rows, right_rows);
@@ -2778,114 +2923,22 @@ pub(super) fn handle_join(
     let right_op = executor.plan_to_operator(right)?;
     let timeout_ctx = executor.timeout_ctx();
 
-    // Split compound ON conditions into equi-join keys and residual filters.
-    // This allows hash join even when the condition mixes equality and non-equality predicates.
     match on {
-        None => {
-            // Cross join — use hash join with empty key
-            Ok(Box::new(HashJoinOperator::with_memory_limit(
-                left_op,
-                right_op,
-                join_type.clone(),
-                None,
-                executor.parameters().to_vec(),
-                HashJoinBuildSide::Right,
-                memory_limit,
-                timeout_ctx,
-            )?))
-        }
-        Some(condition) => {
-            // GH#29 (c5, m2): uncorrelated subqueries in the ON condition
-            // are materialized before either operator is built — exactly as
-            // the post-join predicate path does — so a declined `=` term
-            // such as `a.x = (SELECT max(x) FROM c)` is evaluable by the
-            // hash join's combined evaluator (which has no storage) instead
-            // of erroring per candidate pair. GH#29 (c6, m1): a CORRELATED
-            // one is refused here, never silently read as NULL.
-            let condition = executor.materialize_join_subqueries(condition)?;
-            let left_schema = left_op.schema();
-            let right_schema = right_op.schema();
-            let condition_plan = plan_join_condition(&condition, &left_schema, &right_schema);
-
-            if join_condition_needs_nested_loop(&condition_plan, join_type) {
-                // Nothing bound, or a residual under RIGHT / FULL — the whole
-                // (materialized) condition on a nested-loop join, which keeps
-                // a per-TUPLE matched bitmap.
-                return Ok(Box::new(NestedLoopJoinOperator::with_memory_limit(
-                    left_op,
-                    right_op,
-                    join_type.clone(),
-                    Some(condition),
-                    executor.parameters().to_vec(),
-                    memory_limit,
-                    timeout_ctx,
-                )?));
-            }
-
-            let JoinConditionPlan {
-                equi,
-                residual,
-                direct_key_indices,
-                bound_key_pairs,
-            } = condition_plan;
-            let equi = equi.ok_or_else(|| Error::query_execution("hash join planned with no key"))?;
-
-            // GH#29 (c6, m5): under LEFT the residual must be checked INSIDE
-            // the join — a `FilterOperator` on top of the join sees the
-            // NULL-extended rows and drops them, which is how
-            // `na LEFT JOIN nb ON na.id = nb.id AND nb.b > 1000` returned
-            // ZERO rows instead of every `na` row NULL-extended. Under INNER
-            // (and CROSS) a post-join filter is still exactly equivalent, and
-            // is kept: it filters the residual alone instead of re-evaluating
-            // the equality terms the hash lookup already proved.
-            //
-            // GH#29 (c7, n5): the operator is handed the KEYED part plus the
-            // residual SEPARATELY. Candidate 6 handed it `condition` whole,
-            // so every candidate pair re-evaluated the equality terms the
-            // hash lookup had already proved.
-            let residual_inside_join = residual.is_some() && matches!(join_type, crate::sql::JoinType::Left);
-            let (pair_residual, post_join_residual) = if residual_inside_join {
-                (residual, None)
-            } else {
-                (None, residual)
-            };
-            let keys = PreboundJoinKeys {
-                direct_key_indices,
-                bound_key_pairs,
-                keys_cover_condition: true,
-            };
-
-            let mut join_op: Box<dyn PhysicalOperator> = Box::new(HashJoinOperator::new_with_keys(
-                left_op,
-                right_op,
-                join_type.clone(),
-                Some(equi),
-                pair_residual,
-                executor.parameters().to_vec(),
-                keys,
-                if build_left_for_inner {
-                    HashJoinBuildSide::Left
-                } else {
-                    HashJoinBuildSide::Right
-                },
-                memory_limit,
-                timeout_ctx,
-            )?);
-
-            // Apply residual filter on top if present (INNER / CROSS only).
-            if let Some(residual) = post_join_residual {
-                join_op = Box::new(super::filter::FilterOperator::new(
-                    join_op,
-                    residual,
-                    executor.parameters().to_vec(),
-                ));
-            }
-
-            Ok(join_op)
-        }
+        None => build_cross_join(executor, left_op, right_op, join_type, memory_limit, timeout_ctx),
+        Some(condition) => build_non_lateral_join_with_on(
+            executor,
+            left_op,
+            right_op,
+            join_type,
+            condition,
+            build_left_for_inner,
+            memory_limit,
+            timeout_ctx,
+        ),
     }
 }
 
+#[inline(never)]
 pub(super) fn handle_projected_join(
     executor: &mut Executor,
     input: &crate::sql::LogicalPlan,
@@ -3208,56 +3261,84 @@ fn estimate_hash_join_rows(executor: &Executor<'_>, plan: &crate::sql::LogicalPl
     }
 }
 
-fn estimate_index_nested_loop_probe_rows(executor: &Executor<'_>, plan: &crate::sql::LogicalPlan) -> Option<usize> {
-    match plan {
-        crate::sql::LogicalPlan::FilteredScan {
-            table_name,
-            alias,
-            schema,
-            predicate: Some(predicate),
-            ..
-        } => indexed_equality_predicate_is_selective(executor, table_name, alias.as_deref(), schema, predicate)
-            .then_some(1),
-        crate::sql::LogicalPlan::Filter { input, predicate } => {
-            // A filter the optimizer pushed below a join sits over a plain scan
-            // (`FilteredScan` is the single-table shape). An equality on an indexed
-            // column there selects what the index holds under that value: counted,
-            // not guessed, so `WHERE pk = 42` is one row, and a value half the table
-            // shares is not taken for a point.
-            if let crate::sql::LogicalPlan::Scan {
+#[inline(never)]
+fn estimate_index_nested_loop_probe_rows(executor: &Executor<'_>, mut plan: &crate::sql::LogicalPlan) -> Option<usize> {
+    enum PostStep {
+        Filtered,
+        Limit(usize),
+        Join,
+    }
+    let mut post_steps: Vec<PostStep> = Vec::new();
+    let mut base_rows: Option<usize> = None;
+
+    loop {
+        match plan {
+            crate::sql::LogicalPlan::FilteredScan {
                 table_name,
                 alias,
                 schema,
+                predicate: Some(predicate),
                 ..
-            } = input.as_ref()
-            {
-                if let Some(rows) = indexed_equality_rows(executor, table_name, alias.as_deref(), schema, predicate) {
-                    return Some(rows);
+            } => {
+                if indexed_equality_predicate_is_selective(executor, table_name, alias.as_deref(), schema, predicate) {
+                    base_rows = Some(1);
                 }
+                break;
             }
-            estimate_index_nested_loop_probe_rows(executor, input).map(estimate_filtered_rows)
-        }
-        crate::sql::LogicalPlan::Project { input, .. } | crate::sql::LogicalPlan::Sort { input, .. } => {
-            estimate_index_nested_loop_probe_rows(executor, input)
-        }
-        crate::sql::LogicalPlan::Limit { input, limit, .. } => {
-            estimate_index_nested_loop_probe_rows(executor, input).map(|rows| rows.min(*limit))
-        }
-        crate::sql::LogicalPlan::Join {
-            left,
-            right,
-            join_type,
-            on: Some(condition),
-            lateral: false,
-        } if matches!(join_type, crate::sql::JoinType::Inner | crate::sql::JoinType::Left) => {
-            let left_rows = estimate_index_nested_loop_probe_rows(executor, left)?;
-            if left_rows > 128 || !is_plain_scan_like(right) || !right_join_key_has_index(executor, right, condition) {
-                return None;
+            crate::sql::LogicalPlan::Filter { input, predicate } => {
+                if let crate::sql::LogicalPlan::Scan {
+                    table_name,
+                    alias,
+                    schema,
+                    ..
+                } = input.as_ref()
+                {
+                    if let Some(rows) = indexed_equality_rows(executor, table_name, alias.as_deref(), schema, predicate) {
+                        base_rows = Some(rows);
+                        break;
+                    }
+                }
+                post_steps.push(PostStep::Filtered);
+                plan = input;
             }
-            Some(left_rows.saturating_mul(8).min(128))
+            crate::sql::LogicalPlan::Project { input, .. } | crate::sql::LogicalPlan::Sort { input, .. } => {
+                plan = input;
+            }
+            crate::sql::LogicalPlan::Limit { input, limit, .. } => {
+                post_steps.push(PostStep::Limit(*limit));
+                plan = input;
+            }
+            crate::sql::LogicalPlan::Join {
+                left,
+                right,
+                join_type: crate::sql::JoinType::Inner | crate::sql::JoinType::Left,
+                on: Some(condition),
+                lateral: false,
+            } => {
+                if !is_plain_scan_like(right) || !right_join_key_has_index(executor, right, condition) {
+                    return None;
+                }
+                post_steps.push(PostStep::Join);
+                plan = left;
+            }
+            _ => return None,
         }
-        _ => None,
     }
+
+    let mut rows = base_rows?;
+    for step in post_steps.into_iter().rev() {
+        rows = match step {
+            PostStep::Filtered => estimate_filtered_rows(rows),
+            PostStep::Limit(limit) => rows.min(limit),
+            PostStep::Join => {
+                if rows > 128 {
+                    return None;
+                }
+                rows.saturating_mul(8).min(128)
+            }
+        };
+    }
+    Some(rows)
 }
 
 /// Worker-execution safety predicate for `[Project over] Join` chains whose

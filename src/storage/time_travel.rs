@@ -185,6 +185,12 @@ pub(crate) fn bounded_read_options(prefix: &[u8]) -> ReadOptions {
     read
 }
 
+pub(crate) fn bounded_read_options_no_cache(prefix: &[u8]) -> ReadOptions {
+    let mut read = bounded_read_options(prefix);
+    read.fill_cache(false);
+    read
+}
+
 /// The first key past every key that starts with `prefix`; `None` for none.
 pub(crate) fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut end = prefix.to_vec();
@@ -1510,7 +1516,7 @@ impl SnapshotManager {
                 let plain = bincode::serialize(tuple)
                     .map_err(|e| Error::storage(format!("snapshot current tuple does not encode: {e}")))?;
                 if let Some(logical) = codec.logical_row(table, row, &plain, None)? {
-                    *tuple = bincode::deserialize(&logical)
+                    *tuple = super::row_format_v2::decode_row_auto(&logical)
                         .map_err(|e| Error::storage(format!("logical snapshot tuple does not decode: {e}")))?;
                 }
                 super::table_layout::refuse_physical_version(table, row, tuple)?;
@@ -1551,13 +1557,26 @@ impl SnapshotManager {
     }
 
     pub fn configure_elision(&self, elide_latest_version: bool) {
-        self.elide_latest_version.store(elide_latest_version, Ordering::Relaxed);
+        self.configure_elision_for_store(elide_latest_version, false, false);
+    }
 
-        let sentinel_present = matches!(self.db.get(ELIDE_SENTINEL_KEY), Ok(Some(_)));
+    pub fn configure_elision_for_store(
+        &self,
+        elide_latest_version: bool,
+        is_existing_store: bool,
+        elide_existing_opt_in: bool,
+    ) {
+        let sentinel_present = matches!(
+            self.db.get(ELIDE_SENTINEL_KEY),
+            Ok(Some(ref bytes)) if bytes.as_slice() == [1u8]
+        );
         if sentinel_present {
             self.maybe_elided_rows.store(true, Ordering::Relaxed);
         }
-        if elide_latest_version {
+        let enable = elide_latest_version && (!is_existing_store || sentinel_present || elide_existing_opt_in);
+        self.elide_latest_version.store(enable, Ordering::Relaxed);
+
+        if enable {
             // Persist the sentinel eagerly (idempotent) so it is durable ahead of
             // the first flagged insert. Memory-only DBs (persist_metadata=false)
             // never reopen, so the sentinel is unnecessary and the in-process flag
@@ -2354,12 +2373,37 @@ impl SnapshotManager {
         row_id: u64,
         snapshot_ts: u64,
     ) -> Result<Option<(ImageSource, Vec<u8>)>> {
+        self.read_at_snapshot_sourced_with_options(table_name, row_id, snapshot_ts, true, None)
+    }
+
+    /// Full-table snapshot scan variant: bypasses `snapshot_cache` and sets
+    /// `fill_cache(false)` on RocksDB reads so 1M-row `AS OF` scans do not
+    /// bloat the block cache or thrash the snapshot cache, and reuses the
+    /// already-scanned `data:` value when the row has no `v_idx:` history.
+    pub(crate) fn read_at_snapshot_sourced_no_cache(
+        &self,
+        table_name: &str,
+        row_id: u64,
+        snapshot_ts: u64,
+        preloaded_current: Option<&[u8]>,
+    ) -> Result<Option<(ImageSource, Vec<u8>)>> {
+        self.read_at_snapshot_sourced_with_options(table_name, row_id, snapshot_ts, false, preloaded_current)
+    }
+
+    fn read_at_snapshot_sourced_with_options(
+        &self,
+        table_name: &str,
+        row_id: u64,
+        snapshot_ts: u64,
+        use_cache: bool,
+        preloaded_current: Option<&[u8]>,
+    ) -> Result<Option<(ImageSource, Vec<u8>)>> {
         // W2.2(c): capture the table's cache generation BEFORE the lookup. An
         // entry is a hit only when its stamp still matches; storing this
         // pre-lookup generation means a write that bumps the counter during the
         // uncached lookup leaves the fresh entry immediately stale (recomputed
         // next read) rather than served as current.
-        let cache_gen = if self.cache_config.enabled {
+        let cache_gen = if use_cache && self.cache_config.enabled {
             if !self.snapshot_cache_armed.load(Ordering::Relaxed) {
                 self.snapshot_cache_armed.store(true, Ordering::SeqCst);
             }
@@ -2383,7 +2427,13 @@ impl SnapshotManager {
         // were sealed. Callers (`Transaction::get`,
         // `StorageEngine::scan_table_at_snapshot`) bincode-deserialize the
         // result and must never see ciphertext.
-        let result = match self.read_at_snapshot_uncached(table_name, row_id, snapshot_ts)? {
+        let result = match self.read_at_snapshot_uncached_opt(
+            table_name,
+            row_id,
+            snapshot_ts,
+            use_cache,
+            preloaded_current,
+        )? {
             Some((source, stored)) => self
                 .decode_stored_opt(b"v:<version value>", Some(stored))?
                 .map(|image| (source, image)),
@@ -2414,8 +2464,7 @@ impl SnapshotManager {
         let Some((source, value)) = self.read_at_snapshot_sourced(table_name, row_id, snapshot_ts)? else {
             return Ok(None);
         };
-        let mut tuple: crate::Tuple =
-            bincode::deserialize(&value).map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+        let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(&value)?;
         tuple.row_id = Some(row_id);
         if let (Some(layout), ImageSource::Version(written)) = (layout.as_deref(), source) {
             if layout.changed_since(written) {
@@ -2444,8 +2493,7 @@ impl SnapshotManager {
         let Some((source, value)) = self.read_at_snapshot_sourced(table_name, row_id, snapshot_ts)? else {
             return Ok(None);
         };
-        let mut tuple: crate::Tuple =
-            bincode::deserialize(&value).map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+        let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(&value)?;
         tuple.row_id = Some(row_id);
         tuple.branch_id = None;
         if let (Some(layout), ImageSource::Version(written)) = (layout.as_deref(), source) {
@@ -2461,18 +2509,35 @@ impl SnapshotManager {
     /// Read a versioned value without using cache (internal method)
     ///
     /// This is the core implementation that performs the actual database lookup.
-    fn read_at_snapshot_uncached(
+    fn read_at_snapshot_uncached_opt(
         &self,
         table_name: &str,
         row_id: u64,
         snapshot_ts: u64,
+        fill_cache: bool,
+        preloaded_current: Option<&[u8]>,
     ) -> Result<Option<(ImageSource, Vec<u8>)>> {
         let current = |what: &str| -> Result<Option<(ImageSource, Vec<u8>)>> {
+            if let Some(bytes) = preloaded_current {
+                return Ok(Some((ImageSource::Current, bytes.to_vec())));
+            }
             let data_key = format!("data:{}:{}", table_name, row_id);
-            self.db
-                .get(data_key.as_bytes())
-                .map_err(|e| Error::storage(format!("Failed to read {what}: {e}")))
+            let opt = if fill_cache {
+                self.db.get(data_key.as_bytes())
+            } else {
+                let mut read = ReadOptions::default();
+                read.fill_cache(false);
+                self.db.get_opt(data_key.as_bytes(), &read)
+            };
+            opt.map_err(|e| Error::storage(format!("Failed to read {what}: {e}")))
                 .map(|opt| opt.map(|v| (ImageSource::Current, v)))
+        };
+        let make_read_opts = |prefix: &[u8]| {
+            if fill_cache {
+                bounded_read_options(prefix)
+            } else {
+                bounded_read_options_no_cache(prefix)
+            }
         };
         // Use reverse timestamp index for O(log N) lookup
         // Reverse timestamp allows us to find the latest version <= snapshot_ts
@@ -2488,7 +2553,7 @@ impl SnapshotManager {
         let expected_prefix = format!("v_idx:{}:{}:", table_name, row_id);
         let mut iter = self.db.iterator_opt(
             rocksdb::IteratorMode::From(seek_key.as_bytes(), rocksdb::Direction::Forward),
-            bounded_read_options(expected_prefix.as_bytes()),
+            make_read_opts(expected_prefix.as_bytes()),
         );
 
         // Check if we found a matching index entry
@@ -2519,7 +2584,7 @@ impl SnapshotManager {
                             }
                             // Non-elided: fetch the actual versioned `v:` data.
                             return Ok(self
-                                .get_version_by_exact_timestamp(table_name, row_id, actual_ts)?
+                                .get_version_by_exact_timestamp_opt(table_name, row_id, actual_ts, fill_cache)?
                                 .map(|image| (ImageSource::Version(actual_ts), image)));
                         }
                     }
@@ -2534,7 +2599,7 @@ impl SnapshotManager {
         let any_prefix = format!("v_idx:{}:{}:", table_name, row_id);
         let any_iter = self.db.iterator_opt(
             rocksdb::IteratorMode::From(any_prefix.as_bytes(), rocksdb::Direction::Forward),
-            bounded_read_options(any_prefix.as_bytes()),
+            make_read_opts(any_prefix.as_bytes()),
         );
         let has_any_versions = any_iter
             .take(1)
@@ -2542,24 +2607,11 @@ impl SnapshotManager {
             .any(|(k, _)| k.starts_with(any_prefix.as_bytes()));
 
         if !has_any_versions {
-            // Item #2: a COPY fast-batch row carries no per-row `v:`/`v_idx:` —
-            // its insert timestamp lives in a `vmeta:` range marker instead. If
-            // a live marker covers this row, it is visible ONLY from that ts
-            // onward; an AS-OF read that predates the COPY must not see it.
-            // (Fast-out: `covering_ts` is one relaxed atomic load when no
-            // markers exist, so the common non-COPY case pays nothing here.)
             if let Some(marker_ts) = self.copy_markers.covering_ts(table_name, row_id) {
                 if snapshot_ts < marker_ts {
-                    // Row did not exist yet at this snapshot.
                     return Ok(None);
                 }
-                // snapshot_ts >= marker_ts: the row is visible and (having no
-                // versions) has never been updated, so `data:` is its value —
-                // fall through to the direct read below.
             }
-            // No MVCC versions at all — row was written via non-versioned path
-            // (marker-covered & visible, or a genuine pre-MVCC fast insert).
-            // Read from the data key directly.
             return current("data key fallback");
         }
 
@@ -2733,7 +2785,7 @@ impl SnapshotManager {
         if !changed_layout && !side_storage {
             return Ok(Some(image));
         }
-        let mut tuple: crate::Tuple = bincode::deserialize(&image)
+        let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(&image)
             .map_err(|e| Error::storage(format!("Failed to deserialize a row version: {}", e)))?;
         if let (ImageSource::Version(written), Some(layout)) = (source, layout) {
             if changed_layout {
@@ -2796,8 +2848,7 @@ impl SnapshotManager {
             let plain = self
                 .decode_stored_opt(b"data:<row in a view>", Some(stored))?
                 .unwrap_or_default();
-            let mut tuple: crate::Tuple = bincode::deserialize(&plain)
-                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+            let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(&plain)?;
             if let Some(layout) = viewed.layout.as_deref() {
                 layout.bring_forward(table, written, &mut tuple)?;
             }
@@ -2847,11 +2898,22 @@ impl SnapshotManager {
     /// Get a specific version by exact timestamp
     ///
     /// Helper method used by the indexed lookup.
-    fn get_version_by_exact_timestamp(&self, table_name: &str, row_id: u64, timestamp: u64) -> Result<Option<Vec<u8>>> {
+    fn get_version_by_exact_timestamp_opt(
+        &self,
+        table_name: &str,
+        row_id: u64,
+        timestamp: u64,
+        fill_cache: bool,
+    ) -> Result<Option<Vec<u8>>> {
         let key = format!("v:{}:{}:{}", table_name, row_id, timestamp);
-        self.db
-            .get(key.as_bytes())
-            .map_err(|e| Error::storage(format!("Failed to read version: {}", e)))
+        let opt = if fill_cache {
+            self.db.get(key.as_bytes())
+        } else {
+            let mut read = ReadOptions::default();
+            read.fill_cache(false);
+            self.db.get_opt(key.as_bytes(), &read)
+        };
+        opt.map_err(|e| Error::storage(format!("Failed to read version: {}", e)))
             .map(|opt| opt.map(|v| v.to_vec()))
     }
 
@@ -3769,7 +3831,7 @@ impl SnapshotManager {
         let newest = {
             let mut iter = self.db.iterator_opt(
                 rocksdb::IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward),
-                bounded_read_options(prefix.as_bytes()),
+                bounded_read_options_no_cache(prefix.as_bytes()),
             );
             match iter.next() {
                 Some(item) => {
@@ -3818,11 +3880,14 @@ impl SnapshotManager {
     ) -> Result<()> {
         let image = match before {
             Some(image) => Some(Cow::Borrowed(image)),
-            None => self
-                .db
-                .get(format!("data:{table_name}:{row_id}").as_bytes())
-                .map_err(|e| Error::storage(format!("row history data read failed: {e}")))?
-                .map(Cow::Owned),
+            None => {
+                let mut read = ReadOptions::default();
+                read.fill_cache(false);
+                self.db
+                    .get_opt(format!("data:{table_name}:{row_id}").as_bytes(), &read)
+                    .map_err(|e| Error::storage(format!("row history data read failed: {e}")))?
+                    .map(Cow::Owned)
+            }
         };
         if let Some(image) = image {
             let logical = if before.is_some() {

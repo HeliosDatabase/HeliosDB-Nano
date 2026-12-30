@@ -384,7 +384,7 @@ pub fn scan_renamed_table_as_of(
         else {
             continue;
         };
-        let mut tuple: Tuple = bincode::deserialize(&raw_tuple_bytes)
+        let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&raw_tuple_bytes)
             .map_err(|e| Error::storage(format!("failed to deserialize archived row {row_id}: {e}")))?;
         tuple.row_id = Some(row_id);
         if let (Some(layout), ImageSource::Version(written)) = (archive_layout.as_deref(), source) {

@@ -221,7 +221,6 @@
     clippy::maybe_infinite_iter,
     clippy::needless_option_as_deref,
     clippy::suspicious_else_formatting,
-    clippy::useless_transmute,
     // Casting lints - intentional in numeric code
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -347,6 +346,7 @@ pub mod stack_guard; // how deep a statement may nest on the running thread
 mod types;
 mod utility_ddl; // REINDEX, CREATE DOMAIN, CREATE TABLESPACE
 mod write_volume;
+pub(crate) mod yaml_util;
 // `config` was originally private but the encryption / sync
 // benchmarks reference its `KeySource` enum directly.  Promoted
 // to `pub` so the benches compile.  External consumers should
@@ -1978,13 +1978,10 @@ pub struct EmbeddedDatabase {
     /// by the same `current_schema_set` atomic, so the default path never reads
     /// this lock.
     search_path: std::sync::Arc<parking_lot::RwLock<Vec<String>>>,
-    /// Monotonic "some session has used a non-`public` `search_path`" gate.
-    /// `false` until the first `SET search_path TO <non-public>` on ANY wire
-    /// session; while `false` the `_for_session` paths skip the per-session
-    /// schema lookup entirely, so the default wire workload (pg35, always
-    /// `public`) pays zero extra thread-local / session traffic — mirroring the
-    /// cheap-atomic gate `result_cache_nonempty` uses for the result cache.
-    any_session_schema_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Count of active wire sessions with a non-`public` `search_path` / `current_schema`.
+    /// When 0, `_for_session` global-path guards skip per-session schema lookup;
+    /// each `try_pgwire_*` fast path checks `handles.1.is_schema_active()` per session.
+    active_schema_sessions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Hot-path mirror of "`current_schema` is set (non-`public`)". The literal
     /// fast paths (fast INSERT/UPDATE/DELETE/SELECT) resolve bare names directly
     /// and must yield to the planner when a `search_path` is active; they check
@@ -2295,31 +2292,12 @@ impl Drop for EmbeddedDatabase {
             }
         }
 
-        // R4.2: checkpoint ART/HNSW index snapshots at clean shutdown so the
-        // next open loads them instead of re-scanning every table. Skipped
-        // when any transaction is still open — its eagerly-applied index
-        // entries are not committed data and must not be snapshotted (the
-        // next open rebuilds from rows instead, which is always correct).
-        // Runs LAST of the two durable close-time writes — see the ordering
-        // requirement documented on the counter flush above.
+        // GH#35 (A2): advance the durable logical-WAL checkpoint at a CLEAN
+        // close, after the row counters above are durable and BEFORE the index
+        // snapshot checkpoint so the snapshot markers record the final clean
+        // RocksDB sequence number prior to memtable flush.
         let txn_open = self.global_txn_active.load(std::sync::atomic::Ordering::Acquire)
             || self.session_txn_count.load(std::sync::atomic::Ordering::Acquire) > 0;
-        if writes_at_close && last_owner && !txn_open && self.storage.index_snapshots_on_close() {
-            if let Err(e) = self.storage.persist_index_snapshots() {
-                tracing::warn!("index snapshot checkpoint at close failed: {}", e);
-            }
-        } else if last_owner && txn_open {
-            tracing::debug!("skipping index snapshot checkpoint: transaction still open at drop");
-        }
-
-        // GH#35 (A2): advance the durable logical-WAL checkpoint at a CLEAN
-        // close, after the row counters and index snapshots above are durable.
-        // Every entry a session wrote is already applied by the time this runs,
-        // so leaving it above the checkpoint only gives the next open history
-        // it cannot tell apart from redo — the GH#35 data-loss shape. Skipped
-        // with a transaction still open (its write set is not committed data)
-        // and on `clone_for_trigger()` clones (the last-owner gate below), so a
-        // trigger firing mid-statement can never checkpoint.
         if writes_at_close
             && !txn_open
             && self.storage.wal_checkpoint_on_close()
@@ -2328,6 +2306,21 @@ impl Drop for EmbeddedDatabase {
             if let Err(e) = self.storage.checkpoint_logical_wal() {
                 tracing::warn!("logical WAL checkpoint at close failed: {}", e);
             }
+        }
+
+        // R4.2: checkpoint ART/HNSW index snapshots at clean shutdown so the
+        // next open loads them instead of re-scanning every table. Skipped
+        // when any transaction is still open — its eagerly-applied index
+        // entries are not committed data and must not be snapshotted (the
+        // next open rebuilds from rows instead, which is always correct).
+        // Runs LAST of the durable close-time writes — see the ordering
+        // requirement documented on the counter flush above.
+        if writes_at_close && last_owner && !txn_open && self.storage.index_snapshots_on_close() {
+            if let Err(e) = self.storage.persist_index_snapshots() {
+                tracing::warn!("index snapshot checkpoint at close failed: {}", e);
+            }
+        } else if last_owner && txn_open {
+            tracing::debug!("skipping index snapshot checkpoint: transaction still open at drop");
         }
 
         // Flush RocksDB's memtables after every close-time write above, so the
@@ -4649,6 +4642,7 @@ impl EmbeddedDatabase {
                 std::sync::Arc::clone(&session.scoped)
             };
             scoped.reset_all_gucs();
+            self.sync_session_schema_active(&scoped, false);
             if reset_role_and_auth {
                 scoped.access().clear_overrides();
             }
@@ -5175,11 +5169,11 @@ impl EmbeddedDatabase {
         }
         let _standby = self.admit_on_physical_standby(sql)?;
 
-        let _qps = self.charge_tenant_query_for_session(session_id)?;
         let _guard = self.session_statement_guard(session_id, sql)?;
         self.privilege_precheck_on_search_path(session_id, sql)?;
         let (handled, _branch_scope) = self.branch_statement_gate(sql, false)?;
         if let Some((rows, schema)) = handled {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             self.enforce_session_result_limits(session_id, &rows)?;
             return Ok(Some((schema, rows)));
         }
@@ -5188,6 +5182,7 @@ impl EmbeddedDatabase {
         else {
             return Ok(None);
         };
+        let _qps = self.charge_tenant_query_for_session(session_id)?;
         let (rows, schema) = res?;
         self.enforce_session_result_limits(session_id, &rows)?;
         Ok(Some((schema, rows)))
@@ -9083,9 +9078,23 @@ impl EmbeddedDatabase {
         // were still there, and a commit that then failed left them so for good.
         if !explicit {
             let art = std::sync::Arc::clone(self.storage.art_indexes());
+            let row_locks = std::sync::Arc::clone(self.storage.row_locks());
+            let row_cache = std::sync::Arc::clone(self.storage.row_cache());
             let table = table_name.to_string();
-            txn.after_commit(move || art.clear_table_indexes(&table));
-        } else if !self.storage.art_indexes().list_table_indexes(table_name).is_empty() {
+            txn.after_commit(move || {
+                art.clear_table_indexes(&table);
+                row_locks.invalidate_table(&table);
+                row_cache.invalidate_table(&table);
+            });
+        } else {
+            let row_locks = std::sync::Arc::clone(self.storage.row_locks());
+            let row_cache = std::sync::Arc::clone(self.storage.row_cache());
+            let table = table_name.to_string();
+            txn.after_commit(move || {
+                row_locks.invalidate_table(&table);
+                row_cache.invalidate_table(&table);
+            });
+            if !self.storage.art_indexes().list_table_indexes(table_name).is_empty() {
             for tuple in &rows {
                 let Some(row_id) = tuple.row_id else {
                     continue;
@@ -9102,6 +9111,7 @@ impl EmbeddedDatabase {
                         col_values,
                     },
                 );
+            }
             }
         }
         // R5.V1: the truncated rows leave the HNSW vector indexes too, undone
@@ -9724,8 +9734,9 @@ impl EmbeddedDatabase {
         if let Err(e) = sql::do_block::check_language(&language) {
             return Some(Err(e));
         }
-        let block = match sql::routine_cache::parsed_block(&body) {
+        let block = match sql::routine_cache::parsed_block_checked(&body) {
             Ok(b) => b,
+            Err(e) if e.raised_sqlstate().is_some() => return Some(Err(e)),
             Err(e) => return Some(Err(Error::sql_parse(format!("syntax error in DO block: {e}")))),
         };
         if !block.is_pure_compute() {
@@ -9752,8 +9763,13 @@ impl EmbeddedDatabase {
         sql::do_block::check_language(language)?;
         // A block may run DDL and other effects a retry would repeat (as CALL).
         storage::layout_epochs::note_side_effect("a DO block ran");
-        let block = sql::routine_cache::parsed_block(body)
-            .map_err(|e| Error::sql_parse(format!("syntax error in DO block: {e}")))?;
+        let block = sql::routine_cache::parsed_block_checked(body).map_err(|e| {
+            if e.raised_sqlstate().is_some() {
+                e
+            } else {
+                Error::sql_parse(format!("syntax error in DO block: {e}"))
+            }
+        })?;
         let should_rotate = txn.is_statement_scoped()
             && !sql::procedural::runtime::is_txn_control_forbidden()
             && !self.has_active_call_txn()
@@ -14180,9 +14196,7 @@ impl EmbeddedDatabase {
                                                     None => return Err(Error::concurrent_update(table_name)),
                                                 };
                                                 let mut row: Tuple =
-                                                    bincode::deserialize(&existing_raw).map_err(|err| {
-                                                        Error::storage(format!("Failed to deserialize tuple: {}", err))
-                                                    })?;
+                                                    crate::storage::row_format_v2::decode_row_auto(&existing_raw)?;
                                                 self.storage.resolve_column_storage_refs(
                                                     table_name,
                                                     &schema,
@@ -14360,8 +14374,10 @@ impl EmbeddedDatabase {
                                         if stage_columnar_grouped {
                                             pending_columnar.push((existing_row_id, existing_tuple.clone()));
                                         }
-                                        let updated_val = bincode::serialize(&existing_tuple)
-                                            .map_err(|err| Error::storage(err.to_string()))?;
+                                        let updated_val = storage::row_format_v2::encode_row_for_storage(
+                                            &existing_tuple,
+                                            self.storage.config().storage.row_format_v2,
+                                        )?;
                                         // B2: the branch's own image (and its own
                                         // tombstone cleared) on a branch — never
                                         // main's `data:` key.
@@ -14593,7 +14609,10 @@ impl EmbeddedDatabase {
                         if stage_columnar_grouped {
                             pending_columnar.push((row_id, tuple.clone()));
                         }
-                        let val = bincode::serialize(&tuple).map_err(|e| Error::storage(e.to_string()))?;
+                        let val = storage::row_format_v2::encode_row_for_storage(
+                            &tuple,
+                            self.storage.config().storage.row_format_v2,
+                        )?;
 
                         // sprinter 5a78b8288153: CLAIM the row's PK/UNIQUE keys
                         // BEFORE it is staged — the enforcing tree decides, in
@@ -14691,19 +14710,6 @@ impl EmbeddedDatabase {
                                     return Err(Error::query_execution(format!("Storage quota exceeded: {}", e)));
                                 }
                             }
-
-                            // Record CDC event for INSERT
-                            let new_values = serde_json::to_string(&tuple.values).unwrap_or_else(|_| "[]".to_string());
-
-                            self.tenant_manager.record_change_event(
-                                crate::tenant::ChangeType::Insert,
-                                table_name.to_string(),
-                                row_id.to_string(),
-                                None, // no old values for INSERT
-                                Some(new_values),
-                                context.tenant_id,
-                                None, // transaction_id could be added if tracked
-                            );
                         }
 
                         self.trigger_after_insert(trg.as_ref(), table_name, &schema, &tuple, row_id)?;
@@ -15313,29 +15319,10 @@ impl EmbeddedDatabase {
                         )?;
 
                         let row_id = new_tuple.row_id.unwrap_or(0);
-                        updates.push((row_id, old_tuple.clone(), new_tuple.clone()));
-
-                        // Record CDC event for UPDATE
-                        if let Some(context) = self.effective_tenant_context() {
-                            let old_values =
-                                serde_json::to_string(&old_tuple.values).unwrap_or_else(|_| "[]".to_string());
-                            let new_values =
-                                serde_json::to_string(&new_tuple.values).unwrap_or_else(|_| "[]".to_string());
-
-                            self.tenant_manager.record_change_event(
-                                crate::tenant::ChangeType::Update,
-                                table_name.to_string(),
-                                row_id.to_string(),
-                                Some(old_values),
-                                Some(new_values),
-                                context.tenant_id,
-                                None,
-                            );
-                        }
-
                         if let Some(trg) = &trg {
                             trg.after_row(Some(&old_tuple), Some(&new_tuple));
                         }
+                        updates.push((row_id, old_tuple, new_tuple));
                     }
                 }
 
@@ -15350,38 +15337,40 @@ impl EmbeddedDatabase {
                     self.storage
                         .stage_columnar_rows_grouped_in_transaction(table_name, &row_refs, &schema, txn, false)?;
                 }
+                let needs_fk = !updates.is_empty() && self.fk_actions_needed(table_name, true)?;
+                let has_tenant = self.effective_tenant_context().is_some();
+                let mut storage_delta: i64 = 0;
+                let mut fk_updates = if needs_fk {
+                    Vec::with_capacity(updates.len())
+                } else {
+                    Vec::new()
+                };
                 // Buffer updates in transaction write set for ACID guarantees
                 // Updates are only visible after transaction commits
                 // Use branch-aware keys so updates on branches don't pollute main
-                for (row_id, old_tuple, tuple) in &updates {
+                for (row_id, old_tuple, tuple) in updates {
                     // sprinter 6bc4a4040eb7 (B2): on a branch, the branch's own
                     // image (its own tombstone cleared) staged in `txn` — and
                     // nothing else: no shared ART, no HNSW, no logical WAL.
                     if let Some(view) = &branch_view {
-                        view.put(Some(txn), table_name, *row_id, tuple)?;
+                        view.put(Some(txn), table_name, row_id, &tuple)?;
+                        if needs_fk {
+                            fk_updates.push((row_id, old_tuple, tuple));
+                        }
                         continue;
                     }
-                    let key = self.storage.branch_aware_data_key(table_name, *row_id);
-                    let value = bincode::serialize(tuple)
-                        .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
+                    let key = self.storage.branch_aware_data_key(table_name, row_id);
+                    let value = storage::row_format_v2::encode_row_for_storage(
+                        &tuple,
+                        self.storage.config().storage.row_format_v2,
+                    )?;
                     txn.put(key.clone(), value.clone())?;
 
-                    // R0.2: only touch ART when an indexed column changed.
-                    // The eager delete+reinsert pair opens a window where
-                    // concurrent PK probes miss the row entirely, and a
-                    // rollback replays the same gap — for payload-only
-                    // updates both are pure hazard with zero effect.
-                    // W2.0: on a branch the row is written to `bdata:` (via
-                    // `branch_aware_data_key` above); the process-wide ART must
-                    // neither gain the branch's new value nor lose main's old one
-                    // (a main probe treats `index_get_all` as authoritative), so
-                    // skip ART maintenance on a branch — branch reads never use
-                    // the shared ART.
                     if !on_branch
                         && self
                             .storage
                             .art_indexes()
-                            .tuple_update_affects_indexes(table_name, &schema, old_tuple, tuple)
+                            .tuple_update_affects_indexes(table_name, &schema, &old_tuple, &tuple)
                     {
                         let mut old_col_values = std::collections::HashMap::with_capacity(schema.columns.len());
                         let mut new_col_values = std::collections::HashMap::with_capacity(schema.columns.len());
@@ -15393,13 +15382,13 @@ impl EmbeddedDatabase {
                                 new_col_values.insert(col.name.clone(), v.clone());
                             }
                         }
-                        if let Err(e) = self.remove_index_entries_held(txn, table_name, *row_id, &old_col_values) {
+                        if let Err(e) = self.remove_index_entries_held(txn, table_name, row_id, &old_col_values) {
                             tracing::debug!("ART index update/delete-old for '{}': {}", table_name, e);
                         }
                         if let Err(e) = self
                             .storage
                             .art_indexes()
-                            .on_insert(table_name, *row_id, &new_col_values)
+                            .on_insert(table_name, row_id, &new_col_values)
                         {
                             tracing::debug!("ART index update/insert-new for '{}': {}", table_name, e);
                         }
@@ -15407,7 +15396,7 @@ impl EmbeddedDatabase {
                             txn,
                             ArtUndoOp::RestoreUpdated {
                                 table_name: table_name.clone(),
-                                row_id: *row_id,
+                                row_id,
                                 old_col_values,
                                 new_col_values,
                             },
@@ -15418,20 +15407,14 @@ impl EmbeddedDatabase {
                     if self.vector_dml_gate(table_name) {
                         let vops = self.storage.vector_indexes().on_row_update_staged(
                             table_name,
-                            *row_id,
+                            row_id,
                             &schema,
-                            Some(old_tuple),
-                            tuple,
+                            Some(&old_tuple),
+                            &tuple,
                         );
                         self.push_vector_undo(txn, vops);
                     }
 
-                    // P0#2: still append the logical WAL entry (so crash-recovery
-                    // replay and logical replication stay consistent), but WITHOUT a
-                    // per-statement fsync by default — durability matches the RocksDB
-                    // WriteBatch at commit. The legacy fsync-per-statement behavior
-                    // (which capped durable UPDATE throughput at the device fsync rate)
-                    // is opt-in via storage.logical_wal_per_statement.
                     if !skip_fast_paths && self.storage.is_wal_enabled() {
                         if self.storage.logical_wal_per_statement() {
                             self.storage.log_data_update(table_name, &key, &value)?;
@@ -15441,24 +15424,28 @@ impl EmbeddedDatabase {
                     }
 
                     // Invalidate row cache (stale after update)
-                    self.storage.row_cache().invalidate(table_name, *row_id);
+                    self.storage.row_cache().invalidate(table_name, row_id);
+
+                    if has_tenant {
+                        let new_size = bincode::serialize(&tuple)
+                            .map(|bytes| bytes.len() as i64)
+                            .unwrap_or(256);
+                        storage_delta += new_size;
+                    }
+                    if let Some(p) = &returning_projection {
+                        let _ = p.project(&tuple)?;
+                    }
+                    if needs_fk {
+                        fk_updates.push((row_id, old_tuple, tuple));
+                    }
                 }
 
-                self.apply_fk_parent_updates(txn, table_name, &schema, &updates)?;
+                if needs_fk {
+                    self.apply_fk_parent_updates(txn, table_name, &schema, &fk_updates)?;
+                }
 
                 // Update storage quota tracking (UPDATEs may change storage size)
                 if let Some(context) = self.effective_tenant_context() {
-                    // Calculate storage change from updates
-                    let mut storage_delta: i64 = 0;
-                    for (_row_id, _old_tuple, new_tuple) in &updates {
-                        let new_size = bincode::serialize(new_tuple)
-                            .map(|bytes| bytes.len() as i64)
-                            .unwrap_or(256);
-                        // We don't have old tuple size here, so we approximate
-                        // In production, would track old size or calculate from storage
-                        storage_delta += new_size;
-                    }
-
                     if let Some(current_quota) = self.tenant_manager.get_quota_tracking(context.tenant_id) {
                         let new_storage = (current_quota.storage_bytes_used as i64 + storage_delta).max(0) as u64;
                         if let Err(e) = self.tenant_manager.update_storage_usage(context.tenant_id, new_storage) {
@@ -15467,15 +15454,10 @@ impl EmbeddedDatabase {
                     }
                 }
 
-                // Project RETURNING clause columns from updated tuples
-                let returned_tuples: Vec<Tuple> = match &returning_projection {
-                    Some(p) => updates
-                        .iter()
-                        .map(|(_, _, tuple)| p.project(tuple))
-                        .collect::<Result<Vec<_>>>()?,
-                    None => Vec::new(),
-                };
-                let _ = returned_tuples; // RETURNING clause results handled separately
+                drop(fk_updates);
+                if update_count >= 1024 && self.storage.memory_budget().total_budget_bytes() <= 64 * 1024 * 1024 {
+                    storage::memory_budget::run_edge_reclaim_hook();
+                }
 
                 Ok(update_count)
             }
@@ -15673,22 +15655,6 @@ impl EmbeddedDatabase {
                             // Collect tuple for RETURNING clause before deletion
                             if let Some(p) = &returning_projection {
                                 returned_tuples.push(p.project(&tuple)?);
-                            }
-
-                            // Record CDC event for DELETE
-                            if let Some(context) = self.effective_tenant_context() {
-                                let old_values =
-                                    serde_json::to_string(&tuple.values).unwrap_or_else(|_| "[]".to_string());
-
-                                self.tenant_manager.record_change_event(
-                                    crate::tenant::ChangeType::Delete,
-                                    table_name.to_string(),
-                                    row_id.to_string(),
-                                    Some(old_values),
-                                    None, // no new values for DELETE
-                                    context.tenant_id,
-                                    None,
-                                );
                             }
                         }
 
@@ -16253,9 +16219,7 @@ impl EmbeddedDatabase {
             embedded_scoped: crate::session::scoped::SessionScopedState::new_for_engine(
                 engine_instance,
             ),
-            any_session_schema_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )),
+            active_schema_sessions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             plan_cache: std::sync::Arc::new(PlanCache::new(
                 sharded_lru::ShardedLruCache::new(
                     std::num::NonZeroUsize::new(256).unwrap_or(std::num::NonZeroUsize::MIN),
@@ -16356,10 +16320,9 @@ impl EmbeddedDatabase {
             std::sync::Arc::clone(&storage),
         ));
 
-        // Use temporary directory for in-memory DB dumps if not specified
-        let dump_path = std::env::temp_dir().join("heliosdb_dumps");
-        let dump_manager =
-            std::sync::Arc::new(storage::DumpManager::new(dump_path, storage::DumpCompressionType::Zstd));
+        let dump_manager = std::sync::Arc::new(storage::DumpManager::new_in_memory(
+            storage::DumpCompressionType::Zstd,
+        ));
 
         let engine_instance = storage.instance_id();
         let session_manager = std::sync::Arc::new(crate::session::SessionManager::new_for_engine(engine_instance));
@@ -16460,9 +16423,7 @@ impl EmbeddedDatabase {
             embedded_scoped: crate::session::scoped::SessionScopedState::new_for_engine(
                 engine_instance,
             ),
-            any_session_schema_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )),
+            active_schema_sessions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             plan_cache: std::sync::Arc::new(PlanCache::new(
                 sharded_lru::ShardedLruCache::new(
                     std::num::NonZeroUsize::new(256).unwrap_or(std::num::NonZeroUsize::MIN),
@@ -16689,14 +16650,15 @@ impl EmbeddedDatabase {
             std::sync::Arc::clone(&storage),
         ));
 
-        let dump_path = if let Some(ref p) = config.storage.path {
-            p.clone()
-        } else {
-            std::env::temp_dir().join("heliosdb_dumps")
+        let dump_manager = match config.storage.path {
+            Some(ref p) => std::sync::Arc::new(storage::DumpManager::new(
+                p.clone(),
+                storage::DumpCompressionType::Zstd,
+            )),
+            None => std::sync::Arc::new(storage::DumpManager::new_in_memory(
+                storage::DumpCompressionType::Zstd,
+            )),
         };
-
-        let dump_manager =
-            std::sync::Arc::new(storage::DumpManager::new(dump_path, storage::DumpCompressionType::Zstd));
 
         let engine_instance = storage.instance_id();
         let session_manager = std::sync::Arc::new(crate::session::SessionManager::new_for_engine(engine_instance));
@@ -16833,7 +16795,7 @@ impl EmbeddedDatabase {
             search_path: std::sync::Arc::new(parking_lot::RwLock::new(Vec::new())),
             current_schema_set: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             embedded_scoped: crate::session::scoped::SessionScopedState::new_for_engine(engine_instance),
-            any_session_schema_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            active_schema_sessions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             plan_cache: std::sync::Arc::new(PlanCache::new(
                 sharded_lru::ShardedLruCache::new(
                     std::num::NonZeroUsize::new(256).unwrap_or(std::num::NonZeroUsize::MIN),
@@ -17725,6 +17687,7 @@ impl EmbeddedDatabase {
         }
         let retriable = !self.in_transaction() && !sql::classifier::classify_sql(sql).is_transaction_control();
         let statement = || {
+            let _qps = self.charge_tenant_query()?;
             self.run_embedded_autocommit_retry(retriable, || {
                 self.run_layout_statement(self.in_transaction(), || self.execute_body(sql))
             })
@@ -18174,8 +18137,14 @@ impl EmbeddedDatabase {
 
         let table_name = Self::plan_insert_table(plan)?;
         let shard_info = self.shard_fast_write_info(table_name)?;
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         // Spec R5.1: before the spec, so it is read with no schema statement running.
         let _locks = lock_main_table_or_return!(self, table_name);
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         let spec = match self.fast_param_insert_spec(sql, plan, true)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
@@ -18343,8 +18312,14 @@ impl EmbeddedDatabase {
             return Some(self.insert_validated_tuples_in_transaction(&spec.table_name, tuples, &spec.schema, txn));
         }
         drop(txn_guard);
+        if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+            return Some(Err(e));
+        }
         // Spec R5.1: through the batch's write or commit, every branch below.
         let _locks = lock_main_table_at_generation_or_return!(self, &spec.table_name, generation);
+        if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+            return Some(Err(e));
+        }
 
         if !self.storage.fast_dml_requires_logical_wal() && Self::fast_insert_batch_can_use_direct_write(&spec.schema) {
             let prepared = match self.prepare_fast_insert_batch(&spec.table_name, tuples, &spec.schema) {
@@ -18519,6 +18494,34 @@ impl EmbeddedDatabase {
         columns: &[String],
         rows: Vec<Vec<Option<String>>>,
     ) -> std::result::Result<Result<u64>, Vec<Vec<Option<String>>>> {
+        self.copy_bulk_insert_in_session_txn_owned_inner(session_id, table_name, columns, rows, false)
+    }
+
+    pub(crate) fn copy_bulk_insert_in_session_txn_streaming(
+        &self,
+        session_id: crate::session::SessionId,
+        table_name: &str,
+        columns: &[String],
+        rows: Vec<Vec<Option<String>>>,
+        omit_rows_kv_when_unneeded: bool,
+    ) -> std::result::Result<Result<u64>, Vec<Vec<Option<String>>>> {
+        self.copy_bulk_insert_in_session_txn_owned_inner(
+            session_id,
+            table_name,
+            columns,
+            rows,
+            omit_rows_kv_when_unneeded,
+        )
+    }
+
+    fn copy_bulk_insert_in_session_txn_owned_inner(
+        &self,
+        session_id: crate::session::SessionId,
+        table_name: &str,
+        columns: &[String],
+        rows: Vec<Vec<Option<String>>>,
+        omit_rows_kv_when_unneeded: bool,
+    ) -> std::result::Result<Result<u64>, Vec<Vec<Option<String>>>> {
         let _identity_override = match self.session_statement_context_guard(session_id) {
             Ok(guard) => guard,
             Err(e) => return Ok(Err(e)),
@@ -18621,7 +18624,8 @@ impl EmbeddedDatabase {
             }
         };
 
-        if tuples.len() >= storage::sst_bulk_copy::SST_BULK_COPY_MIN_ROWS
+        if (tuples.len() >= storage::sst_bulk_copy::SST_BULK_COPY_MIN_ROWS
+            || (omit_rows_kv_when_unneeded && txn.has_pending_sst_copies()))
             && !has_uniqueness_checks
             && self
                 .storage
@@ -18666,10 +18670,20 @@ impl EmbeddedDatabase {
                 }
                 prepared.push((row_id, tuple));
             }
+            let sst_compression = if self.storage.config().storage.memory_only {
+                crate::config::CompressionType::None
+            } else {
+                self.storage.config().storage.compression
+            };
+            let keep_rows_kv = !omit_rows_kv_when_unneeded
+                || txn.needs_sst_commit_materialization(Some(&self.storage));
             let (sst_file, rows_kv, first_row_id, last_row_id) = match storage::sst_bulk_copy::build_sorted_table_sst(
                 self.storage.sst_staging_dir(),
                 &spec.table_name,
                 &prepared,
+                sst_compression,
+                self.storage.config().storage.row_format_v2,
+                keep_rows_kv,
             ) {
                 Ok(built) => built,
                 Err(e) => {
@@ -18690,6 +18704,7 @@ impl EmbeddedDatabase {
                 sst_file,
                 first_row_id,
                 last_row_id,
+                row_count: row_count as usize,
                 rows_kv,
             };
             match txn.stage_pending_sst_copy(staged_copy) {
@@ -18763,12 +18778,18 @@ impl EmbeddedDatabase {
             return Err(rows);
         }
 
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Ok(Err(e));
+        }
         // Spec R5.1: COPY FROM's lock, through its one batch. COPY reaches this from the
         // wire handler with no statement above it, off the async worker.
         let _locks = match self.storage.lock_main_table_for_write(table_name) {
             Ok(locks) => locks,
             Err(e) => return Ok(Err(e)),
         };
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Ok(Err(e));
+        }
         let explicit_columns: Option<Vec<&str>> =
             (!columns.is_empty()).then(|| columns.iter().map(String::as_str).collect());
         // `fast_literal_insert_spec` resolves the schema + column indices and
@@ -20270,8 +20291,14 @@ impl EmbeddedDatabase {
                 returning,
                 ..
             } => {
+                if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+                    return Some(Err(e));
+                }
                 // Spec R5.1: through the whole batch.
                 let _locks = lock_main_table_or_return!(self, table_name);
+                if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+                    return Some(Err(e));
+                }
                 let spec = match self.fast_param_update_spec(sql, table_name, assignments, selection, returning)? {
                     Ok(spec) => spec,
                     Err(e) => return Some(Err(e)),
@@ -20314,8 +20341,14 @@ impl EmbeddedDatabase {
                 returning,
                 ..
             } => {
+                if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+                    return Some(Err(e));
+                }
                 // Spec R5.1: through the whole batch.
                 let _locks = lock_main_table_or_return!(self, table_name);
+                if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+                    return Some(Err(e));
+                }
                 let spec = match self.fast_param_delete_spec(sql, table_name, selection, returning)? {
                     Ok(spec) => spec,
                     Err(e) => return Some(Err(e)),
@@ -20395,7 +20428,13 @@ impl EmbeddedDatabase {
         let prefix = trimmed.as_bytes().get(..6)?;
         if prefix.eq_ignore_ascii_case(b"UPDATE") {
             let spec = self.cached_fast_param_update_spec(sql)?;
+            if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+                return Some(Err(e));
+            }
             let _locks = lock_main_table_at_generation_or_return!(self, &spec.table_name, generation);
+            if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+                return Some(Err(e));
+            }
             if self.tenant_manager.should_apply_rls(&spec.table_name, "UPDATE")
                 || self.trigger_registry.has_triggers_for_table(&spec.table_name)
                 || self.partition_is_parent(&spec.table_name)
@@ -20408,7 +20447,13 @@ impl EmbeddedDatabase {
 
         if prefix.eq_ignore_ascii_case(b"DELETE") {
             let spec = self.cached_fast_param_delete_spec(sql)?;
+            if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+                return Some(Err(e));
+            }
             let _locks = lock_main_table_at_generation_or_return!(self, &spec.table_name, generation);
+            if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+                return Some(Err(e));
+            }
             if self.tenant_manager.should_apply_rls(&spec.table_name, "DELETE")
                 || self.trigger_registry.has_triggers_for_table(&spec.table_name)
                 || self.partition_is_parent(&spec.table_name)
@@ -20528,8 +20573,14 @@ impl EmbeddedDatabase {
             return None;
         }
 
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         // Spec R5.1: before the spec and before the row it reads.
         let _locks = lock_main_table_or_return!(self, table_name);
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         let spec = match self.fast_param_update_spec(sql, table_name, assignments, selection, returning)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
@@ -20777,8 +20828,14 @@ impl EmbeddedDatabase {
             return None;
         }
 
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         // Spec R5.1: before the spec and before the row it reads.
         let _locks = lock_main_table_or_return!(self, table_name);
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         let spec = match self.fast_param_delete_spec(sql, table_name, selection, returning)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
@@ -20836,9 +20893,10 @@ impl EmbeddedDatabase {
             return None;
         }
         let pk_key = crate::storage::art_manager::ArtIndexManager::encode_key(std::slice::from_ref(pk_value));
+        let use_pk_only = spec.pk_only_delete && !self.storage.should_track_tenant_cdc_for_table(&spec.table_name);
         // Spec R5.4 (P12): the epoch before the read, the row's lock after it.
         let epoch = self.storage.row_locks().table_epoch(&spec.table_name);
-        let (row_id, existing_row) = if spec.pk_only_delete {
+        let (row_id, existing_row) = if use_pk_only {
             match self.storage.art_indexes().pk_index_lookup(&spec.table_name, &pk_key) {
                 Some(row_id) => (row_id, None),
                 None => return Some(Ok(0)),
@@ -20885,7 +20943,7 @@ impl EmbeddedDatabase {
             ),
         };
         let existing_row = match checked {
-            FastPkRow::Current(row) => (!spec.pk_only_delete).then_some(row),
+            FastPkRow::Current(row) => (!use_pk_only).then_some(row),
             FastPkRow::Gone => return Some(Ok(0)),
             FastPkRow::Decline => return None,
             FastPkRow::Failed(e) => return Some(Err(e)),
@@ -20894,7 +20952,7 @@ impl EmbeddedDatabase {
         // Spec R5.4 (F1.3): the logical-WAL entry rides the delete's own write group
         // (`StorageEngine::write_fast_row_change`).
         let result = (|| {
-            if spec.pk_only_delete {
+            if use_pk_only {
                 self.storage
                     .delete_tuple_fast_pk_only(&spec.table_name, row_id, &pk_key, pk_value)
             } else {
@@ -22243,8 +22301,7 @@ impl EmbeddedDatabase {
 
         let prefix = format!("data:{table_name}:");
         let image = |row_id: u64, bytes: &[u8]| -> Result<Tuple> {
-            let mut tuple: Tuple =
-                bincode::deserialize(bytes).map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+            let mut tuple: Tuple = crate::storage::row_format_v2::decode_row_auto(bytes)?;
             tuple.row_id = Some(row_id);
             self.storage.shape_row(table_name, schema.columns.len(), &mut tuple)?;
             Ok(tuple)
@@ -22583,9 +22640,15 @@ impl EmbeddedDatabase {
             return None;
         }
         let shard_info = self.shard_fast_write_info(table_name)?;
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
 
         // Spec R5.1: before the spec, so it is read with no schema statement running.
         let _locks = lock_main_table_or_return!(self, table_name);
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         let spec = match self.fast_literal_insert_spec(table_name, columns.as_deref(), None, true)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
@@ -23153,7 +23216,10 @@ impl EmbeddedDatabase {
                 return Err(e);
             }
         }
-        let val = bincode::serialize(&tuple).map_err(|e| Error::storage(e.to_string()))?;
+        let val = storage::row_format_v2::encode_row_for_storage(
+            &tuple,
+            self.storage.config().storage.row_format_v2,
+        )?;
         let key = self.storage.branch_aware_data_key(table_name, row_id);
         if let Err(e) = txn.put_insert_fast(key, val) {
             // On a branch no ART entry was written (see the `on_branch` gate
@@ -23515,9 +23581,15 @@ impl EmbeddedDatabase {
         }
 
         let shard_info = self.shard_fast_write_info(table_name)?;
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
 
         // Spec R5.1: before the spec and before the row it reads.
         let _locks = lock_main_table_or_return!(self, table_name);
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         let set_cols: Vec<&str> = assignments.iter().map(|(c, _)| *c).collect();
         let pk_cols: Vec<&str> = pk_preds.iter().map(|(c, _)| *c).collect();
         let spec = match self.fast_literal_update_spec(table_name, &set_cols, &pk_cols)? {
@@ -23804,6 +23876,9 @@ impl EmbeddedDatabase {
             return None;
         }
 
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         // Spec R5.1: before the spec and before the row it reads, into the scope both
         // callers opened, which outlives the write.
         let in_callers_scope = self.storage.table_locks().statement_scope();
@@ -23811,6 +23886,9 @@ impl EmbeddedDatabase {
             return Some(Err(e));
         }
         drop(in_callers_scope);
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         let fk_mode = self.session_fk_mode();
         let fk_source = *self.fk_validation_source.read();
         let spec = match self.fast_literal_delete_spec(table_name, pk_col, fk_mode, fk_source)? {
@@ -23832,9 +23910,11 @@ impl EmbeddedDatabase {
         // with no valid key for the PK column's type (GH#15).
         let pk_value = Self::fast_parse_pk_probe_value(pk_val_str, &spec.pk_data_type)?;
         let pk_key = crate::storage::art_manager::ArtIndexManager::encode_key(std::slice::from_ref(&pk_value));
+        let use_pk_only =
+            spec.pk_only_delete && !require_tuple && !self.storage.should_track_tenant_cdc_for_table(&spec.table_name);
         // Spec R5.4 (P12): before the row is read (`FastDeleteTarget::epoch`).
         let epoch = self.storage.row_locks().table_epoch(&spec.table_name);
-        let (row_id, existing_row) = if spec.pk_only_delete && !require_tuple {
+        let (row_id, existing_row) = if use_pk_only {
             match self.storage.art_indexes().pk_index_lookup(&spec.table_name, &pk_key) {
                 Some(row_id) => (row_id, None),
                 None => return Some(Ok(None)),
@@ -23869,7 +23949,7 @@ impl EmbeddedDatabase {
             pk_value,
             schema: std::sync::Arc::clone(&spec.schema),
             existing_row,
-            pk_only_delete: spec.pk_only_delete,
+            pk_only_delete: use_pk_only,
             pk_col_idx: spec.pk_col_idx,
             epoch,
         })))
@@ -24351,7 +24431,10 @@ impl EmbeddedDatabase {
         self.storage
             .stage_tuple_for_column_storage_in_transaction(table_name, row_id, updated, schema, txn)?;
         let key = self.storage.branch_aware_data_key(table_name, row_id);
-        let value = bincode::serialize(updated).map_err(|e| Error::storage(e.to_string()))?;
+        let value = storage::row_format_v2::encode_row_for_storage(
+            updated,
+            self.storage.config().storage.row_format_v2,
+        )?;
         if self.storage.implicit_smfi().has_table(table_name)
             && self.storage.key_manager_ref().is_none()
             && !self.storage.is_branch_active()
@@ -24489,7 +24572,10 @@ impl EmbeddedDatabase {
         self.storage
             .stage_columnar_rows_grouped_in_transaction(table_name, &[(row_id, row)], schema, txn, true)?;
         let key = self.storage.branch_aware_data_key(table_name, row_id);
-        let val = bincode::serialize(row).map_err(|e| Error::storage(e.to_string()))?;
+        let val = storage::row_format_v2::encode_row_for_storage(
+            row,
+            self.storage.config().storage.row_format_v2,
+        )?;
         self.claim_row_keys_in_transaction(txn, table_name, row_id, schema, row)?;
         if let Err(e) = txn.put(key, val) {
             // The row never landed, so the claim is a phantom.
@@ -24628,8 +24714,7 @@ impl EmbeddedDatabase {
             }
             return Ok(LockedRow::Gone);
         };
-        let mut latest: Tuple =
-            bincode::deserialize(&raw).map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+        let mut latest: Tuple = crate::storage::row_format_v2::decode_row_auto(&raw)?;
         self.storage
             .resolve_column_storage_refs(table_name, schema, row_id, &mut latest)?;
         self.storage.shape_row(table_name, schema.columns.len(), &mut latest)?;
@@ -25338,7 +25423,10 @@ impl EmbeddedDatabase {
             projection,
             &analyzed_predicates,
         ) {
-            Ok(Some(rows)) => Some(Ok(rows)),
+            Ok(Some(rows)) => {
+                self.storage.index_workload().maybe_record_plan(plan);
+                Some(Ok(rows))
+            }
             Ok(None) => None,
             Err(e) => Some(Err(e)),
         }
@@ -28088,6 +28176,7 @@ impl EmbeddedDatabase {
             return Ok(cursor.count);
         }
         let retriable = !self.in_transaction() && !sql::classifier::classify_sql(sql).is_transaction_control();
+        let _qps = self.charge_tenant_query()?;
         self.run_embedded_autocommit_retry(retriable, || self.execute_params_inner(sql, params, None))
     }
 
@@ -28299,6 +28388,7 @@ impl EmbeddedDatabase {
     /// the HDB-008 boundary.
     /// Spec R5.6: [`Self::execute_many_params_attempt`] under a layout read set.
     fn execute_many_params_inner(&self, sql: &str, rows: &[Vec<Value>]) -> Result<u64> {
+        let _qps = self.charge_tenant_query()?;
         self.run_layout_statement(self.in_transaction(), || self.execute_many_params_attempt(sql, rows))
     }
 
@@ -28397,6 +28487,7 @@ impl EmbeddedDatabase {
         }
         let retriable = !self.in_transaction() && !sql::classifier::classify_sql(sql).is_transaction_control();
         offload_statement(|| {
+            let _qps = self.charge_tenant_query()?;
             self.run_embedded_autocommit_retry(retriable, || self.execute_params_returning_expecting(sql, params, None))
         })
     }
@@ -28432,6 +28523,7 @@ impl EmbeddedDatabase {
         params: &[Value],
         expected: Option<ExpectedResultShape<'_>>,
     ) -> Result<(u64, Vec<Tuple>)> {
+        let _qps = self.charge_tenant_query()?;
         self.run_layout_statement(self.in_transaction(), || {
             self.execute_params_returning_attempt(sql, params, expected)
         })
@@ -29964,9 +30056,8 @@ impl EmbeddedDatabase {
                                             ))
                                         }
                                     };
-                                    let mut current: Tuple = bincode::deserialize(&existing_raw).map_err(|err| {
-                                        Error::storage(format!("Failed to deserialize tuple: {}", err))
-                                    })?;
+                                    let mut current: Tuple =
+                                        crate::storage::row_format_v2::decode_row_auto(&existing_raw)?;
                                     // What `data:` holds may be storage references, and
                                     // this row is written back through the storage
                                     // transform: a COLUMNAR column's reference became
@@ -30795,8 +30886,10 @@ impl EmbeddedDatabase {
                             continue;
                         }
                         let key = self.storage.branch_aware_data_key(table_name, *row_id);
-                        let value = bincode::serialize(tuple)
-                            .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
+                        let value = storage::row_format_v2::encode_row_for_storage(
+                            tuple,
+                            self.storage.config().storage.row_format_v2,
+                        )?;
                         txn.put(key.clone(), value)?;
 
                         // R0.2: only touch ART when an indexed column
@@ -30876,6 +30969,9 @@ impl EmbeddedDatabase {
                     }
                     updated_count
                 };
+                if count >= 1024 && self.storage.memory_budget().total_budget_bytes() <= 64 * 1024 * 1024 {
+                    storage::memory_budget::run_edge_reclaim_hook();
+                }
                 Ok((count, returned_tuples))
             }
             sql::LogicalPlan::MergeBranch {
@@ -31597,7 +31693,10 @@ impl EmbeddedDatabase {
             return Ok(cursor.into_rows());
         }
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
-        offload_statement(|| self.run_layout_statement(self.in_transaction(), || self.query_body(sql, _params)))
+        offload_statement(|| {
+            let _qps = self.charge_tenant_query()?;
+            self.run_layout_statement(self.in_transaction(), || self.query_body(sql, _params))
+        })
     }
 
     /// The body of [`Self::query`], which runs it through
@@ -32058,7 +32157,7 @@ impl EmbeddedDatabase {
             .with_sql(sql.to_string())
             .with_current_schema(self.current_schema())
             .with_search_path(self.current_search_path());
-        let plan = planner.statement_to_plan(statement)?;
+        let plan = sql::SafeLogicalPlan::new(planner.statement_to_plan(statement)?);
         let layout = collector.finish();
         tracing::debug!(
             phase = "plan",
@@ -32094,13 +32193,13 @@ impl EmbeddedDatabase {
         // plan is byte-identical; this only removes per-query allocations.
         let plan = {
             let opt_start = std::time::Instant::now();
-            let optimized = self.cold_optimizer().optimize_recursive(plan)?;
+            let optimized = self.cold_optimizer().optimize_recursive(plan.into_inner())?;
             tracing::debug!(
                 phase = "optimize",
                 duration_us = opt_start.elapsed().as_micros() as u64,
                 "Plan optimized"
             );
-            optimized
+            sql::SafeLogicalPlan::new(optimized)
         };
 
         // 4. Cache the optimized plan. Build the `Arc` once and clone the
@@ -32113,7 +32212,7 @@ impl EmbeddedDatabase {
         // the plan/result caches. A genuinely repeated query warms on its
         // second run; a plan-cache hit thereafter takes the branch above.
         let admit = !schema_active && !is_non_deterministic && main_ddl.is_none() && self.cache_admits(sql);
-        let plan_arc = std::sync::Arc::new(plan);
+        let plan_arc = std::sync::Arc::new(plan.into_inner());
         if admit {
             self.plan_cache_put_if_current(sql.to_string(), plan_arc.clone(), plan_generation, layout);
         }
@@ -32133,7 +32232,7 @@ impl EmbeddedDatabase {
         } else {
             // RLS active → need an owned plan to rewrite. Clone out of the
             // cached `Arc`, matching the cache-HIT slow path.
-            let rls_plan = self.apply_rls_to_plan_recursive((*plan_arc).clone())?;
+            let rls_plan = sql::SafeLogicalPlan::new(self.apply_rls_to_plan_recursive((*plan_arc).clone())?);
             executor.execute(&rls_plan)?
         };
         tracing::debug!(
@@ -32557,14 +32656,15 @@ impl EmbeddedDatabase {
         // plan under the normalized key instead of re-parsing/planning every
         // literal variant. Only fires for deterministic autocommit SELECTs it
         // can prove safe; everything else falls through to the raw path below.
-        if !schema_active && !Self::query_is_non_deterministic(sql) {
+        let is_explain = cls.kind == sql::classifier::SqlHeadKind::Explain;
+        if !schema_active && !is_explain && !Self::query_is_non_deterministic(sql) {
             if let Some(result) = self.try_normalized_query_with_schema(sql) {
                 return result;
             }
         }
 
-        let cacheable = !schema_active && !self.in_transaction() && !Self::query_is_non_deterministic(sql);
-        if !schema_active {
+        let cacheable = !schema_active && !is_explain && !self.in_transaction() && !Self::query_is_non_deterministic(sql);
+        if !schema_active && !is_explain {
             if let Some((cached_results, columns)) = self.try_cached_query_with_schema(sql) {
                 return Ok(((*cached_results).clone(), columns));
             }
@@ -32584,7 +32684,7 @@ impl EmbeddedDatabase {
         let plan_generation = self.storage.schema_generation();
         let cached_plan = if schema_active { None } else { self.plan_cache.get(sql) };
         let plan = if sql::Parser::is_show_branches(sql) {
-            sql::LogicalPlan::ShowBranches
+            sql::SafeLogicalPlan::new(sql::LogicalPlan::ShowBranches)
         } else if let Some(arc_plan) = cached_plan {
             drop(collector);
             if let Some(result) = self.try_handle_prepared_query_plan_with_schema(&arc_plan)? {
@@ -32608,7 +32708,7 @@ impl EmbeddedDatabase {
             let mut executor =
                 sql::Executor::with_storage(&self.storage).with_timeout(self.effective_statement_timeout_ms());
             if self.has_effective_tenant_context() {
-                let plan = self.apply_rls_to_plan_recursive((*arc_plan).clone())?;
+                let plan = sql::SafeLogicalPlan::new(self.apply_rls_to_plan_recursive((*arc_plan).clone())?);
                 return executor.execute_with_schema(&plan);
             }
             let result = executor.execute_with_schema(&arc_plan)?;
@@ -32623,7 +32723,7 @@ impl EmbeddedDatabase {
                 .with_sql(sql.to_string())
                 .with_current_schema(self.current_schema())
                 .with_search_path(self.current_search_path());
-            planner.statement_to_plan(statement)?
+            sql::SafeLogicalPlan::new(planner.statement_to_plan(statement)?)
         };
         let layout = collector.finish();
 
@@ -32649,11 +32749,11 @@ impl EmbeddedDatabase {
 
         // R-A5: reuse the process-shared stateless optimizer instead of
         // allocating five boxed rules + a StatsCatalog per cold query.
-        let plan = self.cold_optimizer().optimize_recursive(plan)?;
-        let is_show_branches = matches!(plan, sql::LogicalPlan::ShowBranches);
+        let plan = sql::SafeLogicalPlan::new(self.cold_optimizer().optimize_recursive(plan.into_inner())?);
+        let is_show_branches = matches!(*plan, sql::LogicalPlan::ShowBranches);
         // Build the plan Arc once; clone the pointer into the cache (O(1)
         // refcount bump) rather than deep-cloning the whole LogicalPlan.
-        let plan_arc = std::sync::Arc::new(plan);
+        let plan_arc = std::sync::Arc::new(plan.into_inner());
         if admit && !is_show_branches {
             self.plan_cache_put_if_current(
                 sql.to_string(),
@@ -32671,7 +32771,7 @@ impl EmbeddedDatabase {
         // cached entry), so a context-active read still gets the parse+plan
         // saving — only the rewrite-and-execute step re-runs per call.
         if self.has_effective_tenant_context() {
-            let plan = self.apply_rls_to_plan_recursive((*plan_arc).clone())?;
+            let plan = sql::SafeLogicalPlan::new(self.apply_rls_to_plan_recursive((*plan_arc).clone())?);
             return executor.execute_with_schema(&plan);
         }
         let result = executor.execute_with_schema(&plan_arc)?;
@@ -33168,12 +33268,13 @@ impl EmbeddedDatabase {
         path: &std::path::Path,
         compression: storage::DumpCompressionType,
     ) -> Result<storage::DumpMetadata> {
-        // Create a temporary manager with the requested compression
-        let manager = storage::DumpManager::new(
-            path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf(),
-            compression,
-        );
-        manager.create_full_dump(path, self)
+        let manager = match self.storage.data_dir() {
+            Some(dir) => storage::DumpManager::new(dir.to_path_buf(), compression),
+            None => storage::DumpManager::new_in_memory(compression),
+        };
+        let metadata = manager.create_full_dump(path, self)?;
+        self.dump_manager.sync_baseline_from(&manager);
+        Ok(metadata)
     }
 
     /// Create a full dump without compression
@@ -33379,6 +33480,8 @@ impl EmbeddedDatabase {
         // NOTIFYs are dropped with the rollback below.
         if let Ok(pid) = self.session_backend_pid(session_id) {
             crate::notify::hub().release(pid);
+            #[cfg(feature = "oads")]
+            self.oads_runtime.clear_session_proposal_for_pid(pid);
         }
         // A dropped connection must not leak its open transaction (write-set
         // buffers, row locks) or its eager ART index mutations. Taking the
@@ -33435,6 +33538,10 @@ impl EmbeddedDatabase {
         // closes. BEFORE `session_manager.destroy_session`, which is what the
         // backend-pid lookup needs. One relaxed atomic load on every disconnect
         // that never created a temp table.
+        if let Ok(session_lock) = self.session_manager.get_session(session_id) {
+            let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
+            self.sync_session_schema_active(&scoped, false);
+        }
         if let Ok(backend_pid) = self.session_backend_pid(session_id) {
             self.clear_prepared_statements_for_backend(backend_pid);
             sql::temp_tables::drop_backend_temp_tables(&self.storage, backend_pid);
@@ -34405,6 +34512,14 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
+    pub(crate) fn mark_session_transaction_aborted(&self, session_id: crate::session::SessionId) {
+        if let Some(slot) = self.session_txn_slot(session_id) {
+            if let Some(txn) = slot.read().as_ref() {
+                txn.mark_sql_aborted();
+            }
+        }
+    }
+
     /// Rollback transaction for a specific session
     ///
     /// Discards all buffered writes from the session's transaction without
@@ -34511,6 +34626,7 @@ impl EmbeddedDatabase {
     pub fn execute_in_session(&self, session_id: crate::session::SessionId, sql: &str) -> Result<u64> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         offload_statement(|| {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             self.run_layout_statement(self.session_has_open_transaction(session_id), || {
                 self.execute_in_session_body(session_id, sql)
             })
@@ -34726,6 +34842,7 @@ impl EmbeddedDatabase {
     ) -> Result<Vec<Tuple>> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         let rows = offload_statement(|| {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             self.run_layout_statement(self.session_has_open_transaction(session_id), || {
                 self.query_in_session_body(session_id, sql, _params)
             })
@@ -35782,13 +35899,29 @@ impl EmbeddedDatabase {
     /// process-wide `any_session_schema_active` gate so the `_for_session` paths
     /// begin consulting per-session schema; the default (always-`public`) wire
     /// workload never trips it and pays nothing.
+    #[inline]
+    fn sync_session_schema_active(
+        &self,
+        scoped: &crate::session::scoped::SessionScopedState,
+        active: bool,
+    ) {
+        let prev = scoped.set_schema_active(active);
+        if !prev && active {
+            self.active_schema_sessions
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if prev && !active {
+            self.active_schema_sessions
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn set_session_current_schema(
         &self,
         session_id: crate::session::SessionId,
         schema: Option<String>,
     ) -> Result<()> {
         let session_lock = self.session_manager.get_session(session_id)?;
-        {
+        let scoped = {
             let mut session = session_lock.write();
             session.current_schema = schema.clone();
             // Keep the ordered path in lock-step: single-entry (or empty on
@@ -35797,35 +35930,30 @@ impl EmbeddedDatabase {
                 Some(s) => vec![s.clone()],
                 None => Vec::new(),
             };
-        }
-        if schema.is_some() {
-            self.any_session_schema_active
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+            std::sync::Arc::clone(&session.scoped)
+        };
+        self.sync_session_schema_active(&scoped, schema.is_some());
         Ok(())
     }
 
     /// Store this session's FULL ordered `search_path` (I-SP). The single
     /// `current_schema` selector becomes the first non-`public` entry (the CREATE
-    /// target + `current_schema()` scalar); the `any_session_schema_active` gate
-    /// flips exactly when such an entry exists, so a `public`-only path costs the
-    /// default workload nothing.
+    /// target + `current_schema()` scalar); updates per-session `schema_active`
+    /// and `active_schema_sessions` cleanly on set and reset.
     pub(crate) fn set_session_search_path(
         &self,
         session_id: crate::session::SessionId,
         path: Vec<String>,
     ) -> Result<()> {
         let cs = Self::first_non_public(&path);
-        {
+        let scoped = {
             let session_lock = self.session_manager.get_session(session_id)?;
             let mut session = session_lock.write();
             session.current_schema = cs.clone();
             session.search_path = path;
-        }
-        if cs.is_some() {
-            self.any_session_schema_active
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+            std::sync::Arc::clone(&session.scoped)
+        };
+        self.sync_session_schema_active(&scoped, cs.is_some());
         Ok(())
     }
 
@@ -35964,9 +36092,13 @@ impl EmbeddedDatabase {
     /// SQL-keyed caches (which are public-schema-only, see `query_with_columns`)
     /// without cost until some connection actually uses a schema.
     pub(crate) fn session_schema_active(&self, session_id: crate::session::SessionId) -> bool {
-        self.any_session_schema_active
+        self.active_schema_sessions
             .load(std::sync::atomic::Ordering::Relaxed)
-            && matches!(self.session_current_schema(session_id), Ok(Some(_)))
+            > 0
+            && self
+                .session_manager
+                .get_session(session_id)
+                .is_ok_and(|s| s.read().scoped.is_schema_active())
     }
 
     /// sprinter 6bc4a4040eb7 (phase B3): is session `session_id` bound to a
@@ -36107,9 +36239,10 @@ impl EmbeddedDatabase {
         &self,
         session_id: crate::session::SessionId,
     ) -> Option<SessionSchemaOverrideGuard> {
-        if !self
-            .any_session_schema_active
+        if self
+            .active_schema_sessions
             .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
         {
             return None;
         }
@@ -36683,6 +36816,7 @@ impl EmbeddedDatabase {
             return Ok(cursor.count);
         }
         let statement = || {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             Self::guard_committed_call_batch(|| {
                 self.run_layout_statement(self.session_has_open_transaction(session_id), || {
                     self.execute_for_session_body(session_id, sql)
@@ -37037,6 +37171,7 @@ impl EmbeddedDatabase {
         }
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         let out = offload_statement(|| {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             let in_block = self.session_has_open_transaction(session_id);
             let retriable = !in_block && !Self::is_transaction_control(sql);
             self.run_autocommit_retry_of(Some(session_id), retriable, || {
@@ -37242,6 +37377,7 @@ impl EmbeddedDatabase {
     ) -> Result<(u64, Vec<Tuple>)> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         let out = offload_statement(|| {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             let in_block = self.session_has_open_transaction(session_id);
             let retriable = !in_block && !Self::is_transaction_control(sql);
             self.run_autocommit_retry_of(Some(session_id), retriable, || {
@@ -37419,6 +37555,7 @@ impl EmbeddedDatabase {
             });
         }
         let statement = || {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             self.run_autocommit_retry_of(Some(session_id), true, || {
                 self.run_layout_statement(false, || {
                     self.execute_params_for_session_inner_body(session_id, sql, params, plan_override, false)
@@ -37607,6 +37744,105 @@ impl EmbeddedDatabase {
         })
     }
 
+    #[inline]
+    fn pgwire_fast_priv_check_ok(
+        &self,
+        handles: &WireSessionHandles,
+        sql: &str,
+        plan_hint: Option<&sql::LogicalPlan>,
+    ) -> bool {
+        self.pgwire_fast_priv_check_ok_inner(handles, sql, plan_hint, true)
+    }
+
+    fn pgwire_fast_priv_check_ok_inner(
+        &self,
+        handles: &WireSessionHandles,
+        sql: &str,
+        plan_hint: Option<&sql::LogicalPlan>,
+        allow_execute: bool,
+    ) -> bool {
+        if crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+            return true;
+        }
+        if self.tenant_manager.has_rls() {
+            return false;
+        }
+        if let Some(rest) = strip_prefix_icase(sql.trim_start(), "EXECUTE ") {
+            if !allow_execute {
+                return false;
+            }
+            let Some((name, _)) = Self::split_fast_execute(rest) else {
+                return false;
+            };
+            let key = (handles.1.backend_pid(), name);
+            let Some(body) = self.prepared_statement_sql.read().get(&key).cloned() else {
+                return false;
+            };
+            return self.pgwire_fast_priv_check_ok_inner(handles, &body, None, false);
+        }
+        let schema_gen = self.storage.schema_generation();
+        if handles.1.is_fast_sql_allowed(schema_gen, sql) {
+            return true;
+        }
+        let Ok(Some(gate)) = crate::privileges::gate::Gate::for_scoped(&self.storage, &handles.1) else {
+            return false;
+        };
+        if gate.is_anonymous() {
+            return false;
+        }
+        if gate.is_superuser() {
+            handles.1.cache_fast_sql_allowed(schema_gen, sql);
+            return true;
+        }
+        let owned_plan;
+        let plan: &sql::LogicalPlan = match plan_hint {
+            Some(p) => p,
+            None => match self.parameterized_plan_cached(sql) {
+                Ok(p) => {
+                    owned_plan = p;
+                    &owned_plan
+                }
+                Err(_) => return false,
+            },
+        };
+        if let sql::LogicalPlan::Execute { name, .. } = plan {
+            if !allow_execute {
+                return false;
+            }
+            let key = (handles.1.backend_pid(), name.clone());
+            let Some(body) = self.prepared_statement_sql.read().get(&key).cloned() else {
+                return false;
+            };
+            return self.pgwire_fast_priv_check_ok_inner(handles, &body, None, false);
+        }
+        if let sql::LogicalPlan::Insert {
+            table_name, columns, ..
+        } = plan
+        {
+            if let Ok(schema) = self.storage.catalog().get_table_schema(table_name) {
+                let explicit_names: Option<Vec<&str>> =
+                    columns.as_ref().map(|cols| cols.iter().map(String::as_str).collect());
+                let has_omitted_default = schema.columns.iter().any(|col| {
+                    let supplied = explicit_names
+                        .as_ref()
+                        .is_some_and(|cols| cols.iter().any(|c| c.eq_ignore_ascii_case(&col.name)));
+                    !supplied && (col.default_expr.is_some() || col.primary_key)
+                });
+                if has_omitted_default {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        if gate.statement(plan).is_ok() {
+            handles.1.cache_fast_sql_allowed(schema_gen, sql);
+            true
+        } else {
+            false
+        }
+    }
+
     fn run_pgwire_in_txn_fast_inner<T>(
         &self,
         session_id: crate::session::SessionId,
@@ -37615,6 +37851,7 @@ impl EmbeddedDatabase {
         stmt_id: u64,
         require_writable_dml: bool,
         install_scoped_guard: bool,
+        plan_hint: Option<&sql::LogicalPlan>,
         mut body: impl FnMut(&storage::Transaction) -> Result<Option<T>>,
     ) -> Option<Result<T>> {
         if crate::session::scoped::is_session_terminated_id(self.storage.instance_id(), session_id.0)
@@ -37635,14 +37872,12 @@ impl EmbeddedDatabase {
             || self.storage.has_any_inherits()
             || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
-            || self
-                .any_session_schema_active
-                .load(std::sync::atomic::Ordering::Relaxed)
+            || handles.1.is_schema_active()
             || crate::session::role_limits::engine_has_any_role_query_limits(&self.storage).unwrap_or(true)
         {
             return None;
         }
-        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+        if !self.pgwire_fast_priv_check_ok(handles, sql, plan_hint) {
             return None;
         }
         let _identity_guard = install_scoped_guard
@@ -37704,7 +37939,7 @@ impl EmbeddedDatabase {
         require_writable_dml: bool,
         body: impl FnMut(&storage::Transaction) -> Result<Option<T>>,
     ) -> Option<Result<T>> {
-        self.run_pgwire_in_txn_fast_inner(session_id, handles, sql, 0, require_writable_dml, true, body)
+        self.run_pgwire_in_txn_fast_inner(session_id, handles, sql, 0, require_writable_dml, true, None, body)
     }
 
     pub(crate) fn try_pgwire_in_txn_fast_dml(
@@ -37727,7 +37962,20 @@ impl EmbeddedDatabase {
         plan_override: Option<&PinnedPlan>,
         stmt_id: u64,
     ) -> Option<Result<u64>> {
-        self.run_pgwire_in_txn_fast_inner(session_id, handles, sql, stmt_id, true, false, |txn| {
+        let plan_hint = if crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+            None
+        } else {
+            plan_override.and_then(PinnedPlan::current)
+        };
+        self.run_pgwire_in_txn_fast_inner(
+            session_id,
+            handles,
+            sql,
+            stmt_id,
+            true,
+            false,
+            plan_hint.as_deref(),
+            |txn| {
             let is_insert = matches!(sql.trim_start().as_bytes().first(), Some(b'I' | b'i'));
             if is_insert {
                 let _identity_guard = handles
@@ -37800,7 +38048,7 @@ impl EmbeddedDatabase {
         if self.tenant_manager.has_rls() {
             return None;
         }
-        self.run_pgwire_in_txn_fast_inner(session_id, handles, sql, stmt_id, false, false, |txn| {
+        self.run_pgwire_in_txn_fast_inner(session_id, handles, sql, stmt_id, false, false, None, |txn| {
             match self.try_session_txn_fast_select_into(sql, params, stmt_id, txn, false, out_vals) {
                 Some(res) => res.map(Some),
                 None => Ok(None),
@@ -37825,11 +38073,12 @@ impl EmbeddedDatabase {
             || Self::contains_sql_keyword(sql, b"BRANCH"))
     }
 
-    fn pgwire_autocommit_select_gates_ok(
+    fn pgwire_autocommit_select_gates_ok_inner(
         &self,
         session_id: crate::session::SessionId,
         handles: &WireSessionHandles,
         sql: &str,
+        is_select_one: bool,
     ) -> Option<Result<()>> {
         if crate::session::scoped::is_session_terminated_id(self.storage.instance_id(), session_id.0)
             || handles.1.is_terminated()
@@ -37851,17 +38100,28 @@ impl EmbeddedDatabase {
             || self.storage.has_any_inherits()
             || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
-            || self
-                .any_session_schema_active
-                .load(std::sync::atomic::Ordering::Relaxed)
+            || handles.1.is_schema_active()
             || crate::session::role_limits::engine_has_any_role_query_limits(&self.storage).unwrap_or(true)
         {
             return None;
         }
-        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+        if is_select_one {
+            if crate::privileges::access::scoped_is_anonymous(&handles.1, &self.storage) {
+                return None;
+            }
+        } else if !self.pgwire_fast_priv_check_ok(handles, sql, None) {
             return None;
         }
         Some(Ok(()))
+    }
+
+    fn pgwire_autocommit_select_gates_ok(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+    ) -> Option<Result<()>> {
+        self.pgwire_autocommit_select_gates_ok_inner(session_id, handles, sql, false)
     }
 
     pub(crate) fn try_pgwire_autocommit_select_one_allowed(
@@ -37870,7 +38130,7 @@ impl EmbeddedDatabase {
         handles: &WireSessionHandles,
         sql: &str,
     ) -> Option<Result<()>> {
-        match self.pgwire_autocommit_select_gates_ok(session_id, handles, sql) {
+        match self.pgwire_autocommit_select_gates_ok_inner(session_id, handles, sql, true) {
             None => None,
             Some(Err(e)) => Some(Err(e)),
             Some(Ok(())) => {
@@ -38181,14 +38441,12 @@ impl EmbeddedDatabase {
             || self.storage.has_any_inherits()
             || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
-            || self
-                .any_session_schema_active
-                .load(std::sync::atomic::Ordering::Relaxed)
+            || handles.1.is_schema_active()
             || crate::session::role_limits::engine_has_any_role_query_limits(&self.storage).unwrap_or(true)
         {
             return None;
         }
-        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+        if !self.pgwire_fast_priv_check_ok(handles, sql, None) {
             return None;
         }
         let _qps = match self.charge_tenant_query_against(true, || None) {
@@ -38334,9 +38592,7 @@ impl EmbeddedDatabase {
             || self.storage.has_any_inherits()
             || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
-            || self
-                .any_session_schema_active
-                .load(std::sync::atomic::Ordering::Relaxed)
+            || handles.1.is_schema_active()
             || self.shared_sql_cache_bypassed()
             || handles.1.default_transaction_read_only()
             || handles.1.default_transaction_isolation_pg() == "serializable"
@@ -38344,7 +38600,13 @@ impl EmbeddedDatabase {
         {
             return None;
         }
-        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+        let priv_plan_hint =
+            if crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+                None
+            } else {
+                plan_override.and_then(PinnedPlan::current)
+            };
+        if !self.pgwire_fast_priv_check_ok(handles, sql, priv_plan_hint.as_deref()) {
             return None;
         }
         if let Err(e) = crate::shard::pins::check(&handles.1, &self.storage, sql) {
@@ -38408,10 +38670,16 @@ impl EmbeddedDatabase {
         if !self.storage.fast_row_write_is_bounded(&spec.table_name, &spec.schema) {
             return None;
         }
+        if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+            return Some(Err(e));
+        }
         let _table_hold = match self.storage.lock_main_table_for_write_owned(&spec.table_name) {
             Ok(h) => h,
             Err(_) => return None,
         };
+        if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+            return Some(Err(e));
+        }
         if self.storage.schema_generation() != generation
             || self.tenant_manager.should_apply_rls(&spec.table_name, "UPDATE")
             || self.trigger_registry.has_triggers_for_table(&spec.table_name)
@@ -38521,9 +38789,7 @@ impl EmbeddedDatabase {
             || self.storage.has_any_inherits()
             || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
-            || self
-                .any_session_schema_active
-                .load(std::sync::atomic::Ordering::Relaxed)
+            || handles.1.is_schema_active()
             || self.shared_sql_cache_bypassed()
             || handles.1.default_transaction_read_only()
             || handles.1.default_transaction_isolation_pg() == "serializable"
@@ -38531,7 +38797,7 @@ impl EmbeddedDatabase {
         {
             return None;
         }
-        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+        if !self.pgwire_fast_priv_check_ok(handles, sql, None) {
             return None;
         }
         let _qps = match self.charge_tenant_query_against(true, || None) {
@@ -38644,9 +38910,7 @@ impl EmbeddedDatabase {
             || self.storage.has_any_inherits()
             || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
-            || self
-                .any_session_schema_active
-                .load(std::sync::atomic::Ordering::Relaxed)
+            || handles.1.is_schema_active()
             || self.current_schema_is_set()
             || self.shared_sql_cache_bypassed()
             || handles.1.default_transaction_read_only()
@@ -38655,7 +38919,7 @@ impl EmbeddedDatabase {
         {
             return None;
         }
-        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+        if !self.pgwire_fast_priv_check_ok(handles, sql, None) {
             return None;
         }
 
@@ -39120,6 +39384,7 @@ impl EmbeddedDatabase {
     ) -> Result<(Vec<Tuple>, std::sync::Arc<Schema>)> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         let out = offload_statement(|| {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             self.run_layout_statement(self.session_has_open_transaction(session_id), || {
                 self.query_params_with_schema_for_session_body(session_id, sql, params)
             })
@@ -39353,10 +39618,18 @@ impl EmbeddedDatabase {
             && !self.vector_dml_gate(&spec.table_name)
         {
             let row_id = self.storage.next_row_id_volatile(&spec.table_name);
-            let mut val = Vec::with_capacity(96);
-            if let Err(e) = bincode::serialize_into(&mut val, &tuple) {
-                return Some(Err(Error::storage(e.to_string())));
-            }
+            let val = if self.storage.config().storage.row_format_v2 {
+                match storage::row_format_v2::encode_tuple_v2(&tuple) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                }
+            } else {
+                let mut v = Vec::with_capacity(96);
+                if let Err(e) = bincode::serialize_into(&mut v, &tuple) {
+                    return Some(Err(Error::storage(e.to_string())));
+                }
+                v
+            };
             let key = storage::StackDataKey::build(&spec.table_name, row_id)
                 .as_slice()
                 .to_vec();
@@ -39392,6 +39665,7 @@ impl EmbeddedDatabase {
     pub fn mark_table_dirty(&self, table: &str) {
         // Use a dummy key for tracking
         let _ = self.dirty_tracker.track_insert(table, "dummy_key", &[]);
+        self.dump_manager.dirty_tracker().mark_table_dirty(table);
     }
 
     /// Query data with parameters (SAFE - prevents SQL injection)
@@ -39890,6 +40164,7 @@ impl EmbeddedDatabase {
         sql: &str,
         params: &[Value],
     ) -> Result<(Vec<Tuple>, std::sync::Arc<Schema>)> {
+        let _qps = self.charge_tenant_query()?;
         self.run_layout_statement(self.in_transaction(), || {
             self.query_params_with_schema_attempt(sql, params)
         })
@@ -40327,8 +40602,10 @@ impl EmbeddedDatabase {
                 // Direct RocksDB write — bypasses txn.write_set so
                 // subsequent SQL statements in the outer txn don't pay
                 // O(N) merge_with_write_set cost.
-                let val = bincode::serialize(&tuple)
-                    .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
+                let val = storage::row_format_v2::encode_row_for_storage(
+                    &tuple,
+                    self.storage.config().storage.row_format_v2,
+                )?;
                 let key = self.storage.branch_aware_data_key(table_name, row_id);
                 self.storage
                     .put_bulk_row(table_name, row_id, &schema, &tuple, &key, &val)?;
@@ -40821,8 +41098,13 @@ impl EmbeddedDatabase {
         self.refuse_write_on_physical_standby("insert_vectors")?;
         let vector_mgr = self.storage.vector_indexes();
 
-        // Verify store exists
-        let _ = vector_mgr.get_metadata(store)?;
+        // Verify store exists and validate all inputs upfront before mutating index state
+        let store_meta = vector_mgr.get_metadata(store)?;
+        let expected_dim = match &store_meta.index_type {
+            storage::VectorIndexType::Standard(c) => c.dimension,
+            storage::VectorIndexType::Quantized(c) => c.dimension,
+            storage::VectorIndexType::Persistent(c) => c.dimension,
+        };
 
         if let Some(ref requested_ids) = ids {
             if requested_ids.len() != vectors.len() {
@@ -40830,12 +41112,28 @@ impl EmbeddedDatabase {
                     "Number of vector IDs must match number of vectors".to_string(),
                 ));
             }
+            if requested_ids.iter().any(|id| id.is_empty()) {
+                return Err(Error::VectorIndex("Vector ID must not be empty".to_string()));
+            }
         }
         if let Some(ref metadata_items) = metadata {
             if metadata_items.len() != vectors.len() {
                 return Err(Error::query_execution(
                     "Number of metadata entries must match number of vectors".to_string(),
                 ));
+            }
+        }
+        for (idx, vector) in vectors.iter().enumerate() {
+            if vector.len() != expected_dim {
+                return Err(Error::VectorIndex(format!(
+                    "Vector at index {idx} has dimension {}; store '{store}' requires {expected_dim}",
+                    vector.len()
+                )));
+            }
+            if !vector.iter().all(|f| f.is_finite()) {
+                return Err(Error::VectorIndex(format!(
+                    "Vector at index {idx} contains non-finite float values (NaN or Infinity)"
+                )));
             }
         }
 
@@ -40860,11 +41158,9 @@ impl EmbeddedDatabase {
     pub fn upsert_vectors(&self, store: &str, vectors: Vec<(String, Vec<f32>)>) -> Result<()> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         offload_statement(|| -> Result<()> {
-            // Spec P1.4: refused up front — the delete below ignores its error.
             self.refuse_write_on_physical_standby("upsert_vectors")?;
             let ids: Vec<String> = vectors.iter().map(|(id, _)| id.clone()).collect();
             let values: Vec<Vec<f32>> = vectors.into_iter().map(|(_, vector)| vector).collect();
-            let _ = self.delete_vectors(store, ids.clone());
             self.insert_vectors_with_options(store, Some(ids), values, None, None)?;
             Ok(())
         })
@@ -40880,9 +41176,7 @@ impl EmbeddedDatabase {
     ) -> Result<()> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         offload_statement(|| -> Result<()> {
-            // Spec P1.4: refused up front — the delete below ignores its error.
             self.refuse_write_on_physical_standby("upsert_vectors")?;
-            let _ = self.delete_vectors(store, ids.clone());
             self.insert_vectors_with_options(store, Some(ids), vectors, metadata, namespace)?;
             Ok(())
         })
@@ -40913,6 +41207,26 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
+    fn validate_vector_store_query(
+        store: &str,
+        meta: &storage::VectorIndexMetadata,
+        query: &[f32],
+    ) -> Result<()> {
+        let expected_dim = meta.dimension();
+        if query.len() != expected_dim {
+            return Err(Error::VectorIndex(format!(
+                "Query vector has dimension {}; store '{store}' requires {expected_dim}",
+                query.len()
+            )));
+        }
+        if !query.iter().all(|f| f.is_finite()) {
+            return Err(Error::VectorIndex(
+                "Query vector contains non-finite float values (NaN or Infinity)".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Search for similar vectors
     ///
     /// Returns (vector_id, distance) pairs sorted by similarity
@@ -40921,8 +41235,9 @@ impl EmbeddedDatabase {
         offload_statement(|| -> Result<Vec<(String, f32)>> {
             let vector_mgr = self.storage.vector_indexes();
 
-            // Verify store exists
-            let _ = vector_mgr.get_metadata(store)?;
+            // Verify store exists and query vector is valid
+            let store_meta = vector_mgr.get_metadata(store)?;
+            Self::validate_vector_store_query(store, &store_meta, &query)?;
 
             let results = vector_mgr.search_with_filters(store, &query, k, None, None)?;
 
@@ -40942,7 +41257,8 @@ impl EmbeddedDatabase {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         offload_statement(|| -> Result<Vec<storage::StoredVectorSearchResult>> {
             let vector_mgr = self.storage.vector_indexes();
-            let _ = vector_mgr.get_metadata(store)?;
+            let store_meta = vector_mgr.get_metadata(store)?;
+            Self::validate_vector_store_query(store, &store_meta, &query)?;
             vector_mgr.search_with_filters(store, &query, k, filter, namespace)
         })
     }
@@ -40981,9 +41297,10 @@ impl EmbeddedDatabase {
         namespace: Option<&str>,
     ) -> Result<Vec<storage::StoredVectorSearchResult>> {
         offload_statement(|| -> Result<Vec<storage::StoredVectorSearchResult>> {
-            let query_vec = self.ai_runtime.embed_one(query, None)?;
             let vector_mgr = self.storage.vector_indexes();
-            let _ = vector_mgr.get_metadata(store)?;
+            let store_meta = vector_mgr.get_metadata(store)?;
+            let query_vec = self.ai_runtime.embed_one(query, None)?;
+            Self::validate_vector_store_query(store, &store_meta, &query_vec)?;
             vector_mgr.search_with_filters(store, &query_vec, k, filter, namespace)
         })
     }
@@ -41004,6 +41321,26 @@ impl EmbeddedDatabase {
     ) -> Result<Vec<String>> {
         offload_statement(|| -> Result<Vec<String>> {
             self.refuse_write_on_physical_standby("store_texts")?;
+            if let Some(ref requested_ids) = ids {
+                if requested_ids.len() != texts.len() {
+                    return Err(Error::query_execution(
+                        "Number of vector IDs must match number of texts".to_string(),
+                    ));
+                }
+                if requested_ids.iter().any(|id| id.is_empty()) {
+                    return Err(Error::VectorIndex("Vector ID must not be empty".to_string()));
+                }
+            }
+            if let Some(ref metadata_items) = metadata {
+                if metadata_items.len() != texts.len() {
+                    return Err(Error::query_execution(
+                        "Number of metadata entries must match number of texts".to_string(),
+                    ));
+                }
+            }
+            if self.ai_runtime.has_default_embedding() {
+                let _ = self.storage.vector_indexes().get_metadata(store)?;
+            }
             let vectors = self.ai_runtime.embed_texts(&texts, None)?;
             let mut merged_meta = Vec::with_capacity(texts.len());
             for (idx, text) in texts.into_iter().enumerate() {
@@ -41022,16 +41359,43 @@ impl EmbeddedDatabase {
 
     /// Hybrid search (BM25 + vector kNN fused with Reciprocal Rank Fusion `k=60`) on `store`.
     pub fn hybrid_search(&self, store: &str, query: &str, k: usize) -> Result<Vec<(String, f32)>> {
-        offload_statement(|| -> Result<Vec<(String, f32)>> {
-            let query_vec = self.ai_runtime.embed_one(query, None)?;
+        let results = self.hybrid_search_with_options(store, query, None, k, None, None)?;
+        Ok(results.into_iter().map(|r| (r.id, r.score)).collect())
+    }
+
+    /// Hybrid search (BM25 + vector kNN fused with Reciprocal Rank Fusion `k=60`) on `store`
+    /// with optional precomputed query vector, metadata filter, and namespace scope.
+    pub fn hybrid_search_with_options(
+        &self,
+        store: &str,
+        query: &str,
+        query_vector: Option<Vec<f32>>,
+        k: usize,
+        filter: Option<&std::collections::HashMap<String, serde_json::Value>>,
+        namespace: Option<&str>,
+    ) -> Result<Vec<storage::StoredVectorSearchResult>> {
+        offload_statement(|| -> Result<Vec<storage::StoredVectorSearchResult>> {
+            let vector_mgr = self.storage.vector_indexes();
+            let preloaded_meta = if query_vector.is_some() || self.ai_runtime.has_default_embedding() {
+                Some(vector_mgr.get_metadata(store)?)
+            } else {
+                None
+            };
+            let query_vec = match query_vector {
+                Some(v) => v,
+                None => self.ai_runtime.embed_one(query, None)?,
+            };
+            let store_meta = match preloaded_meta {
+                Some(meta) => meta,
+                None => vector_mgr.get_metadata(store)?,
+            };
+            Self::validate_vector_store_query(store, &store_meta, &query_vec)?;
             if k == 0 {
                 return Ok(Vec::new());
             }
-            let vector_mgr = self.storage.vector_indexes();
-            let _ = vector_mgr.get_metadata(store)?;
             let pool = k.saturating_mul(4).max(32);
 
-            let records = vector_mgr.list_records(store)?;
+            let records = vector_mgr.list_records_in_namespace(store, filter, namespace)?;
             let mut id_to_slot: std::collections::HashMap<String, u64> =
                 std::collections::HashMap::with_capacity(records.len());
             let bm25 = crate::search::bm25::Bm25Index::new();
@@ -41047,7 +41411,7 @@ impl EmbeddedDatabase {
                     bm25.add_document(slot, txt);
                 }
             }
-            let vec_hits = vector_mgr.search_with_filters(store, &query_vec, pool, None, None)?;
+            let vec_hits = vector_mgr.search_with_filters(store, &query_vec, pool, filter, namespace)?;
             let vec_ranked: Vec<u64> = vec_hits
                 .into_iter()
                 .filter_map(|h| id_to_slot.get(&h.id).copied())
@@ -41061,7 +41425,16 @@ impl EmbeddedDatabase {
             Ok(fused
                 .into_iter()
                 .take(k)
-                .filter_map(|(slot, score)| records.get(slot as usize).map(|r| (r.id.clone(), score as f32)))
+                .filter_map(|(slot, score)| {
+                    records.get(slot as usize).map(|r| storage::StoredVectorSearchResult {
+                        id: r.id.clone(),
+                        row_id: r.row_id,
+                        score: score as f32,
+                        vector: Some(r.vector.clone()),
+                        metadata: r.metadata.clone(),
+                        namespace: r.namespace.clone(),
+                    })
+                })
                 .collect())
         })
     }
@@ -42102,7 +42475,7 @@ impl EmbeddedDatabase {
             // connection: it is the SAME backend, so it shares the handle's
             // scoped state rather than minting a second pid.
             embedded_scoped: std::sync::Arc::clone(&self.embedded_scoped),
-            any_session_schema_active: self.any_session_schema_active.clone(),
+            active_schema_sessions: self.active_schema_sessions.clone(),
             plan_cache: self.plan_cache.clone(),
             parse_cache: self.parse_cache.clone(),
             result_cache: self.result_cache.clone(),
@@ -42993,7 +43366,10 @@ impl EmbeddedDatabase {
             }
             for (row_id, new_tuple) in &rows_to_update {
                 let key = self.storage.branch_aware_data_key(table_name, *row_id);
-                let val = bincode::serialize(new_tuple).map_err(|e| Error::storage(e.to_string()))?;
+                let val = storage::row_format_v2::encode_row_for_storage(
+                    new_tuple,
+                    self.storage.config().storage.row_format_v2,
+                )?;
                 txn.put(key.clone(), val.clone())?;
 
                 // Log to WAL for crash recovery — skipped inside an explicit or
@@ -43028,7 +43404,10 @@ impl EmbeddedDatabase {
         }
         for (row_id, new_tuple) in rows_to_update {
             let key = self.storage.branch_aware_data_key(table_name, row_id);
-            let val = bincode::serialize(&new_tuple).map_err(|e| Error::storage(e.to_string()))?;
+            let val = storage::row_format_v2::encode_row_for_storage(
+                &new_tuple,
+                self.storage.config().storage.row_format_v2,
+            )?;
             txn.put(key.clone(), val.clone())?;
 
             // Log to WAL for crash recovery

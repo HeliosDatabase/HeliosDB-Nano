@@ -163,6 +163,7 @@ pub(super) struct BinaryCopyDecoder {
     current_row: Vec<Value>,
     current_row_bytes: usize,
     rows: Vec<Vec<Value>>,
+    buffered_bytes: usize,
     error: Option<CopyBinaryError>,
 }
 
@@ -182,6 +183,7 @@ impl BinaryCopyDecoder {
             current_row: Vec::with_capacity(cap),
             current_row_bytes: 0,
             rows: Vec::new(),
+            buffered_bytes: 0,
             error: None,
         }
     }
@@ -215,6 +217,7 @@ impl BinaryCopyDecoder {
     fn fail(&mut self, err: CopyBinaryError) {
         self.error = Some(err);
         self.rows.clear();
+        self.buffered_bytes = 0;
         self.current_row.clear();
         self.buf.clear();
         self.cursor = 0;
@@ -411,8 +414,30 @@ impl BinaryCopyDecoder {
         }
     }
 
+    pub(super) fn error(&self) -> Option<&CopyBinaryError> {
+        self.error.as_ref()
+    }
+
+    pub(super) fn buffered_rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(super) fn buffered_bytes(&self) -> usize {
+        self.buffered_bytes
+    }
+
+    pub(super) fn take_buffered_rows(&mut self) -> Vec<Vec<Value>> {
+        self.buffered_bytes = 0;
+        std::mem::take(&mut self.rows)
+    }
+
     fn push_completed_row(&mut self) {
         let completed = std::mem::take(&mut self.current_row);
+        self.buffered_bytes = self
+            .buffered_bytes
+            .saturating_add(32)
+            .saturating_add(self.current_row_bytes)
+            .saturating_add(completed.len() * 24);
         self.rows.push(completed);
         if self.max_rows > 0 && self.rows.len() > self.max_rows {
             let cap = self.max_rows;

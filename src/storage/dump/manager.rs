@@ -21,7 +21,8 @@ use crate::storage::ArtIndexManager;
 use crate::{Error, Result, Schema, Tuple};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -981,6 +982,14 @@ pub trait DatabaseRestoreInterface {
     }
 }
 
+const DUMP_STATE_FILE: &str = ".helios_dump_state.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedDumpState {
+    /// Per-table SHA-256 content digests captured at the most recent full or incremental dump.
+    table_digests: BTreeMap<String, String>,
+}
+
 /// Dump Manager
 ///
 /// Manages full and incremental database dumps with compression and integrity checking.
@@ -997,6 +1006,10 @@ pub struct DumpManager {
     data_dir: PathBuf,
     /// Next dump ID counter
     next_dump_id: Arc<Mutex<u64>>,
+    /// Whether dump baseline state should persist to `data_dir` (disabled for in-memory DBs).
+    persist_baseline: bool,
+    /// In-memory mirror of the last dumped per-table content digests.
+    baseline: Arc<RwLock<Option<PersistedDumpState>>>,
 }
 
 impl DumpManager {
@@ -1009,7 +1022,117 @@ impl DumpManager {
             compression,
             data_dir,
             next_dump_id: Arc::new(Mutex::new(1)),
+            persist_baseline: true,
+            baseline: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Create an ephemeral dump manager for in-memory databases (does not persist baseline files on disk).
+    pub fn new_in_memory(compression: CompressionType) -> Self {
+        Self {
+            dump_history: Arc::new(RwLock::new(Vec::new())),
+            last_dump_time: Arc::new(Mutex::new(Instant::now())),
+            dirty_tracker: Arc::new(DirtyTracker::new()),
+            compression,
+            data_dir: PathBuf::new(),
+            next_dump_id: Arc::new(Mutex::new(1)),
+            persist_baseline: false,
+            baseline: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub(crate) fn sync_baseline_from(&self, other: &Self) {
+        *self.baseline.write() = other.baseline.read().clone();
+    }
+
+    fn state_file_path(&self) -> Option<PathBuf> {
+        if self.persist_baseline && self.data_dir.join("CURRENT").is_file() {
+            Some(self.data_dir.join(DUMP_STATE_FILE))
+        } else {
+            None
+        }
+    }
+
+    fn load_baseline(&self) -> Option<PersistedDumpState> {
+        if let Some(path) = self.state_file_path() {
+            if path.is_file() {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Ok(state) = serde_json::from_slice::<PersistedDumpState>(&bytes) {
+                        *self.baseline.write() = Some(state.clone());
+                        return Some(state);
+                    }
+                }
+            }
+        }
+        self.baseline.read().clone()
+    }
+
+    fn save_baseline(&self, state: PersistedDumpState) -> Result<()> {
+        if let Some(path) = self.state_file_path() {
+            static BASELINE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = BASELINE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp_name = format!("{DUMP_STATE_FILE}.{}.{}.tmp", std::process::id(), seq);
+            let tmp_path = self.data_dir.join(tmp_name);
+            let json = serde_json::to_vec_pretty(&state)
+                .map_err(|e| Error::storage(format!("Failed to serialize dump baseline state: {e}")))?;
+            std::fs::write(&tmp_path, json)
+                .map_err(|e| Error::storage(format!("Failed to write dump baseline state: {e}")))?;
+            std::fs::rename(&tmp_path, &path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                Error::storage(format!("Failed to finalize dump baseline state: {e}"))
+            })?;
+        }
+        *self.baseline.write() = Some(state);
+        Ok(())
+    }
+
+    fn compute_table_digest_from_parts(
+        table: &str,
+        schema: &Schema,
+        indexes: &[IndexMetadata],
+        constraints: &crate::sql::TableConstraints,
+        rows: &[Tuple],
+    ) -> Result<String> {
+        let mut hasher = Sha256::new();
+        hasher.update((table.len() as u64).to_le_bytes());
+        hasher.update(table.as_bytes());
+
+        let schema_bytes = bincode::serialize(schema)
+            .map_err(|e| Error::storage(format!("Failed to serialize schema for digest: {e}")))?;
+        hasher.update((schema_bytes.len() as u64).to_le_bytes());
+        hasher.update(&schema_bytes);
+
+        let mut sorted_indexes = indexes.to_vec();
+        sorted_indexes.sort_by(|a, b| {
+            (&a.name, &a.index_type, &a.columns, a.is_unique).cmp(&(&b.name, &b.index_type, &b.columns, b.is_unique))
+        });
+        let indexes_bytes = bincode::serialize(&sorted_indexes)
+            .map_err(|e| Error::storage(format!("Failed to serialize indexes for digest: {e}")))?;
+        hasher.update((indexes_bytes.len() as u64).to_le_bytes());
+        hasher.update(&indexes_bytes);
+
+        let constraints_bytes = bincode::serialize(constraints)
+            .map_err(|e| Error::storage(format!("Failed to serialize constraints for digest: {e}")))?;
+        hasher.update((constraints_bytes.len() as u64).to_le_bytes());
+        hasher.update(&constraints_bytes);
+
+        hasher.update((rows.len() as u64).to_le_bytes());
+        for row in rows {
+            let row_bytes = bincode::serialize(row)
+                .map_err(|e| Error::storage(format!("Failed to serialize row for digest: {e}")))?;
+            hasher.update((row_bytes.len() as u64).to_le_bytes());
+            hasher.update(&row_bytes);
+        }
+
+        Ok(super::verify::hex_sha256(hasher.finalize().as_slice()))
+    }
+
+    fn compute_table_digest<D: DatabaseInterface>(db: &D, table: &str) -> Result<String> {
+        let schema = db.get_table_schema(table)?;
+        let indexes = db.get_table_indexes(table).unwrap_or_default();
+        let constraints = db.get_table_constraints(table).unwrap_or_default();
+        let rows = db.scan_table(table)?;
+        Self::compute_table_digest_from_parts(table, &schema, &indexes, &constraints, &rows)
     }
 
     /// Get next dump ID (atomic counter)
@@ -2178,6 +2301,7 @@ impl DumpManager {
 
         let mut total_rows = 0u64;
         let mut uncompressed_bytes = 0u64;
+        let mut dumped_digests: BTreeMap<String, String> = BTreeMap::new();
 
         // Dump each table
         for (idx, table) in tables.iter().enumerate() {
@@ -2212,7 +2336,8 @@ impl DumpManager {
 
             // Get and write indexes. v3: an index the schema objects carry is
             // recreated from the SCHM section after the data instead.
-            let mut indexes = db.get_table_indexes(table).unwrap_or_default();
+            let all_indexes = db.get_table_indexes(table).unwrap_or_default();
+            let mut indexes = all_indexes.clone();
             indexes.retain(|i| !objects.indexes.iter().any(|o| o.name == i.name));
             let indexes_bytes = bincode::serialize(&indexes)
                 .map_err(|e| Error::storage(format!("Failed to serialize indexes: {}", e)))?;
@@ -2235,6 +2360,12 @@ impl DumpManager {
             } else {
                 db.scan_table_at_dump_snapshot(table, snapshot.as_ref())?
             };
+            if !schema_only {
+                let constraints = db.get_table_constraints(table).unwrap_or_default();
+                let digest =
+                    Self::compute_table_digest_from_parts(table, &schema, &all_indexes, &constraints, &rows)?;
+                dumped_digests.insert(table.clone(), digest);
+            }
             let row_count = rows.len() as u64;
             total_rows += row_count;
 
@@ -2425,6 +2556,18 @@ impl DumpManager {
         }
 
         // Update history and clear dirty state
+        if !schema_only {
+            let mut next_state = if narrows {
+                self.load_baseline().unwrap_or_default()
+            } else {
+                PersistedDumpState::default()
+            };
+            for (table, digest) in dumped_digests {
+                next_state.table_digests.insert(table, digest);
+            }
+            self.save_baseline(next_state)?;
+        }
+
         self.dump_history.write().push(metadata.clone());
         self.dirty_tracker.clear_dirty();
         *self.last_dump_time.lock() = Instant::now();
@@ -2462,7 +2605,38 @@ impl DumpManager {
         db: &D,
         append: bool,
     ) -> Result<DumpMetadata> {
-        let dirty_tables = self.dirty_tracker.get_dirty_tables();
+        // Validate the append target before scanning tables or mutating any baseline/dirty state.
+        let appending = append && output_path.exists();
+        let section_version = if appending {
+            Self::ensure_appendable_incremental_dump(output_path)?
+        } else {
+            DUMP_VERSION
+        };
+
+        let existing_tables = db.list_tables()?;
+        let existing_set: BTreeSet<String> = existing_tables.iter().cloned().collect();
+        let mut dirty_set: BTreeSet<String> = self
+            .dirty_tracker
+            .get_dirty_tables()
+            .into_iter()
+            .filter(|t| existing_set.contains(t))
+            .collect();
+
+        let mut loaded_baseline = self.load_baseline();
+        if let Some(ref baseline) = loaded_baseline {
+            for table in &existing_tables {
+                let digest = Self::compute_table_digest(db, table)?;
+                if baseline.table_digests.get(table) != Some(&digest) {
+                    dirty_set.insert(table.clone());
+                }
+            }
+        } else if dirty_set.is_empty() && self.state_file_path().is_some() {
+            for table in &existing_tables {
+                dirty_set.insert(table.clone());
+            }
+        }
+
+        let dirty_tables: Vec<String> = dirty_set.into_iter().collect();
 
         if dirty_tables.is_empty() {
             return Err(Error::storage("No dirty tables to dump"));
@@ -2504,7 +2678,6 @@ impl DumpManager {
         } else {
             DUMP_VERSION
         };
-
         // Open file in append or create mode
         let file = if appending {
             OpenOptions::new()
@@ -2551,6 +2724,7 @@ impl DumpManager {
 
         let mut total_rows = 0u64;
         let mut uncompressed_bytes = 0u64;
+        let mut updated_digests: BTreeMap<String, String> = BTreeMap::new();
 
         // Dump dirty tables only
         for table in &dirty_tables {
@@ -2601,6 +2775,9 @@ impl DumpManager {
             }
 
             let rows = db.scan_table(table)?;
+            let constraints = db.get_table_constraints(table).unwrap_or_default();
+            let digest = Self::compute_table_digest_from_parts(table, &schema, &indexes, &constraints, &rows)?;
+            updated_digests.insert(table.clone(), digest);
             let row_count = rows.len() as u64;
             total_rows += row_count;
 
@@ -2647,6 +2824,13 @@ impl DumpManager {
         if let Some(stage) = &stage {
             metadata.compressed_size = stage.seal_into(sealed_path, db.backup_keys())?;
         }
+
+        let mut next_state = loaded_baseline.take().unwrap_or_default();
+        next_state.table_digests.retain(|t, _| existing_set.contains(t));
+        for (table, digest) in updated_digests {
+            next_state.table_digests.insert(table, digest);
+        }
+        self.save_baseline(next_state)?;
 
         self.dump_history.write().push(metadata.clone());
         self.dirty_tracker.clear_dirty();
@@ -2820,7 +3004,7 @@ impl DumpManager {
         };
         let input_path: &Path = temp_decrypted.as_ref().map(|t| t.path.as_path()).unwrap_or(outer_path);
 
-        let layout = super::verify::verify_dump_file(input_path)?;
+        let (layout, latest_table_ordinal) = super::verify::verify_unsealed_dump_file_with_ordinals(input_path)?;
         if selection.schema_only && selection.data_only {
             return Err(Error::query_execution(
                 "--schema-only and --data-only cannot be used together",
@@ -2958,6 +3142,7 @@ impl DumpManager {
         let mut partition_records: Vec<PartitionRecordsDump> = Vec::new();
         let mut shard_tables: Vec<ShardTableDump> = Vec::new();
         let mut extended_objects: Option<ExtendedDumpObjects> = None;
+        let mut next_tabl_ordinal: usize = 0;
 
         // Read tables until end marker
         loop {
@@ -3088,6 +3273,9 @@ impl DumpManager {
                 }
             }
 
+            let tabl_ordinal = next_tabl_ordinal;
+            next_tabl_ordinal += 1;
+
             // Read table name
             let mut len_bytes = [0u8; 4];
             reader
@@ -3151,7 +3339,9 @@ impl DumpManager {
                 crate::sql::TableConstraints::default()
             };
 
-            let restore_this = wanted(table.as_str());
+            // In multi-append incremental dumps, only the latest `TABL` snapshot per table is restored.
+            let is_latest = latest_table_ordinal.get(&table).copied() == Some(tabl_ordinal);
+            let restore_this = is_latest && wanted(table.as_str());
             // `--schema-only` reads past the rows; `--data-only` creates nothing.
             let load_rows = restore_this && !selection.schema_only;
             if restore_this && !selection.data_only {
@@ -3495,18 +3685,72 @@ impl DumpManager {
         Ok(bytes.len() as u64)
     }
 
-    /// The format version stamped in an existing dump file's header, or `None`
-    /// when the file is unreadable or not a dump at all.
-    fn read_file_version(path: &Path) -> Option<u32> {
-        let mut file = File::open(path).ok()?;
-        let mut magic = [0u8; 8];
-        file.read_exact(&mut magic).ok()?;
-        if &magic != DUMP_MAGIC_NUMBER {
-            return None;
+    /// Verify that an existing `--append` target is an unsealed incremental dump
+    /// (never an `HBAK0001` backup or a full dump terminated by `ENDD`) and return
+    /// its format version so appended `TABL` sections match the existing layout.
+    fn ensure_appendable_incremental_dump(path: &Path) -> Result<u32> {
+        if super::verify::is_sealed_backup(path)? {
+            return Err(Error::storage(
+                "Cannot append incremental dump to an encrypted HBAK0001 backup file",
+            ));
         }
-        let mut version = [0u8; 4];
-        file.read_exact(&mut version).ok()?;
-        Some(u32::from_le_bytes(version))
+
+        let mut file = File::open(path).map_err(|e| Error::storage(format!("Failed to open dump file: {e}")))?;
+        let mut magic = [0u8; 8];
+        if file.read_exact(&mut magic).is_err() || &magic != DUMP_MAGIC_NUMBER {
+            return Err(Error::storage(
+                "Cannot append incremental dump to an existing file that is not an incremental dump; \
+                 pass a separate incremental output path with --append",
+            ));
+        }
+
+        let mut version_bytes = [0u8; 4];
+        if file.read_exact(&mut version_bytes).is_err() {
+            return Err(Error::storage(
+                "Cannot append incremental dump to a truncated dump file; \
+                 pass a separate incremental output path with --append",
+            ));
+        }
+        let version = u32::from_le_bytes(version_bytes);
+        if version == 0 || version > DUMP_VERSION {
+            return Err(Error::storage(format!("Unsupported dump version: {version}")));
+        }
+
+        let mut len_bytes = [0u8; 4];
+        if file.read_exact(&mut len_bytes).is_ok() {
+            let len = u32::from_le_bytes(len_bytes) as usize;
+            if len > 0 && len <= 8192 - 4 {
+                let mut json = vec![0u8; len];
+                if file.read_exact(&mut json).is_ok() {
+                    if let Ok(meta) = serde_json::from_slice::<DumpMetadata>(&json) {
+                        if meta.dump_type == DumpType::Full {
+                            return Err(Error::storage(
+                                "Cannot append incremental dump to an existing full dump file; \
+                                 pass a separate incremental output path with --append",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Incremental dumps leave the 8 KB metadata region zeroed and begin with `INCR`.
+        // Full dumps (including legacy v1 files) start with `TABL`/`SCHM`/`MANI`/`ENDD`.
+        file.seek(SeekFrom::Start(12 + 8192)).map_err(|_| {
+            Error::storage(
+                "Cannot append incremental dump to an existing full or truncated dump file; \
+                 pass a separate incremental output path with --append",
+            )
+        })?;
+        let mut first_marker = [0u8; 4];
+        if file.read_exact(&mut first_marker).is_err() || &first_marker != b"INCR" {
+            return Err(Error::storage(
+                "Cannot append incremental dump to an existing full dump file; \
+                 pass a separate incremental output path with --append",
+            ));
+        }
+
+        Ok(version)
     }
 
     /// The batch compression the dump file's own header records, or `None` when
@@ -4246,6 +4490,239 @@ mod tests {
         std::fs::write(&test_file, b"different test data")?;
         let checksum3 = manager.calculate_checksum(&test_file)?;
         assert_ne!(checksum1, checksum3);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_incremental_dump_persists_across_fresh_db_and_manager() -> Result<()> {
+        let db_dir = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let dump_dir = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let full_path = dump_dir.path().join("full.heliodump");
+        let delta_path = dump_dir.path().join("delta.heliodump");
+
+        {
+            let db1 = crate::EmbeddedDatabase::new(db_dir.path())?;
+            db1.execute("CREATE TABLE t_clean (id INT PRIMARY KEY, v TEXT)")?;
+            db1.execute("INSERT INTO t_clean VALUES (1, 'unchanged')")?;
+            db1.execute("CREATE TABLE t_dirty (id INT PRIMARY KEY, v TEXT)")?;
+            db1.execute("INSERT INTO t_dirty VALUES (1, 'initial')")?;
+            db1.execute("CREATE TABLE t_upd (id INT PRIMARY KEY, v INT)")?;
+            db1.execute("INSERT INTO t_upd VALUES (1, 10)")?;
+
+            let mgr1 = DumpManager::new(db_dir.path().to_path_buf(), CompressionType::Zstd);
+            let full_meta = mgr1.create_full_dump(&full_path, &db1)?;
+            assert_eq!(full_meta.table_count, 3);
+        }
+
+        // Fresh EmbeddedDatabase modifies t_dirty (INSERT), t_upd (in-place UPDATE), and adds t_new; t_clean stays untouched.
+        {
+            let db2 = crate::EmbeddedDatabase::new(db_dir.path())?;
+            db2.execute("INSERT INTO t_dirty VALUES (2, 'added')")?;
+            db2.execute("UPDATE t_upd SET v = 99 WHERE id = 1")?;
+            db2.execute("CREATE TABLE t_new (id INT PRIMARY KEY)")?;
+            db2.execute("INSERT INTO t_new VALUES (7)")?;
+        }
+
+        // Fresh EmbeddedDatabase + fresh DumpManager picks up persisted dirty state.
+        let db3 = crate::EmbeddedDatabase::new(db_dir.path())?;
+        let mgr2 = DumpManager::new(db_dir.path().to_path_buf(), CompressionType::Zstd);
+        let inc_meta = mgr2.create_incremental_dump(&delta_path, &db3, true)?;
+        assert_eq!(inc_meta.dump_type, DumpType::Incremental);
+        assert_eq!(inc_meta.table_count, 3);
+
+        let mut layout_tables = super::super::verify::verify_dump_file(&delta_path)?.tables;
+        layout_tables.sort();
+        assert_eq!(layout_tables, vec!["t_dirty", "t_new", "t_upd"]);
+
+        // Dirty state was cleared: immediate second incremental dump must fail cleanly.
+        let err_same = mgr2
+            .create_incremental_dump(&delta_path, &db3, true)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err_same.contains("No dirty tables to dump"),
+            "expected cleared dirty state, got: {err_same}"
+        );
+        drop(db3);
+
+        // Cleared state persists across another fresh EmbeddedDatabase + DumpManager.
+        let db4 = crate::EmbeddedDatabase::new(db_dir.path())?;
+        let mgr3 = DumpManager::new(db_dir.path().to_path_buf(), CompressionType::Zstd);
+        let err_fresh = mgr3
+            .create_incremental_dump(&delta_path, &db4, true)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err_fresh.contains("No dirty tables to dump"),
+            "expected persisted cleared state, got: {err_fresh}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_incremental_append_rejects_existing_full_dump_and_preserves_dirty_state() -> Result<()> {
+        let db_dir = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let dump_dir = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let full_path = dump_dir.path().join("full.heliodump");
+        let inc_path = dump_dir.path().join("inc.heliodump");
+
+        let db = crate::EmbeddedDatabase::new(db_dir.path())?;
+        db.execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT)")?;
+        db.execute("INSERT INTO t2 VALUES (1, 'v1'), (2, 'v2')")?;
+
+        let mgr = DumpManager::new(db_dir.path().to_path_buf(), CompressionType::Zstd);
+        mgr.create_full_dump(&full_path, &db)?;
+        let full_bytes_before = std::fs::read(&full_path)?;
+
+        db.execute("INSERT INTO t2 VALUES (3, 'v3')")?;
+
+        let err = mgr
+            .create_incremental_dump(&full_path, &db, true)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("existing full dump"),
+            "expected full-dump append rejection, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&full_path)?,
+            full_bytes_before,
+            "full dump file must not be modified on rejected --append"
+        );
+
+        // Baseline/dirty state must remain intact so a subsequent separate --append succeeds.
+        let inc_meta = mgr.create_incremental_dump(&inc_path, &db, true)?;
+        assert_eq!(inc_meta.table_count, 1);
+        assert_eq!(inc_meta.total_rows, 3);
+
+        let restore_dir = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let mut restored = crate::EmbeddedDatabase::new(restore_dir.path())?;
+        mgr.restore_from_dump(&inc_path, &mut restored)?;
+        let rows = restored.query("SELECT id, v FROM t2 ORDER BY id", &[])?;
+        assert_eq!(rows.len(), 3);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_incremental_dump_ignores_dropped_dirty_table() -> Result<()> {
+        let temp_dir = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let manager = DumpManager::new(temp_dir.path().to_path_buf(), CompressionType::None);
+
+        manager.dirty_tracker().mark_table_dirty("dropped_tbl");
+        manager.dirty_tracker().mark_table_dirty("real_tbl");
+
+        let mut db = MockDatabase::new();
+        let schema = Schema::new(vec![Column::new("id", DataType::Int4)]);
+        db.add_table("real_tbl", schema, vec![Tuple::new(vec![Value::Int4(1)])]);
+
+        let dump_path = temp_dir.path().join("inc_dropped.dump");
+        let meta = manager.create_incremental_dump(&dump_path, &db, false)?;
+        assert_eq!(meta.table_count, 1);
+        let layout = super::super::verify::verify_dump_file(&dump_path)?;
+        assert_eq!(layout.tables, vec!["real_tbl"]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_multi_append_same_table_restore_modes() -> Result<()> {
+        let db_dir = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let dump_dir = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let full_path = dump_dir.path().join("full.heliodump");
+        let inc_path = dump_dir.path().join("inc.heliodump");
+
+        let db = crate::EmbeddedDatabase::new(db_dir.path())?;
+        db.execute("CREATE TABLE m (id INT PRIMARY KEY, v TEXT)")?;
+        db.execute("INSERT INTO m VALUES (1, 'a')")?;
+        db.execute("CREATE TABLE other (id INT PRIMARY KEY, v TEXT)")?;
+        db.execute("INSERT INTO other VALUES (10, 'x')")?;
+
+        let mgr_zstd = DumpManager::new(db_dir.path().to_path_buf(), CompressionType::Zstd);
+        mgr_zstd.create_full_dump(&full_path, &db)?;
+
+        // Append 1 (zstd): modify `m`
+        db.execute("INSERT INTO m VALUES (2, 'b')")?;
+        mgr_zstd.create_incremental_dump(&inc_path, &db, true)?;
+
+        // Append 2 (uncompressed): modify `m` again AND `other`
+        db.execute("UPDATE m SET v = 'a2' WHERE id = 1")?;
+        db.execute("INSERT INTO m VALUES (3, 'c')")?;
+        db.execute("INSERT INTO other VALUES (20, 'y')")?;
+        let mgr_none = DumpManager::new(db_dir.path().to_path_buf(), CompressionType::None);
+        mgr_none.create_incremental_dump(&inc_path, &db, true)?;
+
+        let verified = mgr_zstd.verify_dump(&inc_path)?;
+        assert_eq!(verified, vec!["m".to_string(), "other".to_string()]);
+
+        // 1. Default restore (Refuse) into empty DB
+        let r_default = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let mut db_default = crate::EmbeddedDatabase::new(r_default.path())?;
+        let stats = mgr_zstd.restore_from_dump_stats(
+            &inc_path,
+            &mut db_default,
+            RestoreValidation::Strict,
+            &RestoreSelection::default(),
+        )?;
+        assert_eq!(stats.tables, 2);
+        assert_eq!(stats.rows, 5);
+        let rows = db_default.query("SELECT id, v FROM m ORDER BY id", &[])?;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.first().and_then(|r| r.values.get(1)),
+            Some(&Value::String("a2".to_string()))
+        );
+        assert_eq!(
+            rows.get(2).and_then(|r| r.values.get(1)),
+            Some(&Value::String("c".to_string()))
+        );
+
+        // 2. --clean restore over pre-existing stale tables
+        let r_clean = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let mut db_clean = crate::EmbeddedDatabase::new(r_clean.path())?;
+        db_clean.execute("CREATE TABLE m (id INT PRIMARY KEY, v TEXT)")?;
+        db_clean.execute("INSERT INTO m VALUES (99, 'stale')")?;
+        let clean_sel = RestoreSelection {
+            existing: RestoreExisting::Clean,
+            ..RestoreSelection::default()
+        };
+        let clean_stats =
+            mgr_zstd.restore_from_dump_stats(&inc_path, &mut db_clean, RestoreValidation::Strict, &clean_sel)?;
+        assert_eq!(clean_stats.tables, 2);
+        assert_eq!(clean_stats.rows, 5);
+        assert_eq!(db_clean.query("SELECT id, v FROM m ORDER BY id", &[])?.len(), 3);
+
+        // 3. --if-not-exists restore into empty DB (no collision, still must skip superseded `m`)
+        let r_ine = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let mut db_ine = crate::EmbeddedDatabase::new(r_ine.path())?;
+        let ine_sel = RestoreSelection {
+            existing: RestoreExisting::IfNotExists,
+            ..RestoreSelection::default()
+        };
+        let ine_stats =
+            mgr_zstd.restore_from_dump_stats(&inc_path, &mut db_ine, RestoreValidation::Strict, &ine_sel)?;
+        assert_eq!(ine_stats.tables, 2);
+        assert_eq!(ine_stats.rows, 5);
+
+        // 4. --data-only restore into pre-created empty tables (must load only latest snapshot rows)
+        let r_data = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let mut db_data = crate::EmbeddedDatabase::new(r_data.path())?;
+        db_data.execute("CREATE TABLE m (id INT PRIMARY KEY, v TEXT)")?;
+        db_data.execute("CREATE TABLE other (id INT PRIMARY KEY, v TEXT)")?;
+        let data_sel = RestoreSelection {
+            data_only: true,
+            ..RestoreSelection::default()
+        };
+        let data_stats =
+            mgr_zstd.restore_from_dump_stats(&inc_path, &mut db_data, RestoreValidation::Strict, &data_sel)?;
+        assert_eq!(data_stats.tables, 2);
+        assert_eq!(data_stats.rows, 5);
+        assert_eq!(db_data.query("SELECT id, v FROM m ORDER BY id", &[])?.len(), 3);
 
         Ok(())
     }

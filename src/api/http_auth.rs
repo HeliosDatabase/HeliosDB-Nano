@@ -182,6 +182,9 @@ pub struct HttpAuthPolicy {
     /// across the comparison bounds CPU an unauthenticated peer can occupy; the
     /// permit is RAII so it is released on normal return and on unwind.
     in_flight: Arc<Semaphore>,
+    /// Optional storage engine handle used to authenticate SQL catalog roles
+    /// (`CREATE ROLE ... WITH LOGIN PASSWORD '...'`) via HTTP Basic.
+    storage: std::sync::OnceLock<Arc<crate::storage::StorageEngine>>,
 }
 
 impl std::fmt::Debug for HttpAuthPolicy {
@@ -220,7 +223,20 @@ impl HttpAuthPolicy {
             in_flight: Arc::new(Semaphore::new(limits.max_in_flight)),
             peers: Mutex::new(PeerFailures::default()),
             limits,
+            storage: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Attach the live storage engine so HTTP Basic also authenticates SQL catalog
+    /// roles created with `CREATE ROLE ... WITH LOGIN PASSWORD '...'`.
+    pub fn attach_storage(&self, storage: Arc<crate::storage::StorageEngine>) {
+        let _ = self.storage.set(storage);
+    }
+
+    /// Builder-style variant of [`Self::attach_storage`].
+    pub fn with_storage(self, storage: Arc<crate::storage::StorageEngine>) -> Self {
+        self.attach_storage(storage);
+        self
     }
 
     /// The trust-mode policy: no route authentication. Used for loopback/dev binds
@@ -433,7 +449,16 @@ impl HttpAuthPolicy {
             if username.is_empty() {
                 return false;
             }
-            return verifier.verify_basic(username, password);
+            let role = self.storage.get().and_then(|storage| {
+                storage
+                    .catalog()
+                    .get_role(username)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .and_then(crate::protocol::postgres::password_store::role_login_credentials)
+            });
+            return verifier.verify_basic_with(username, password, role);
         }
 
         false

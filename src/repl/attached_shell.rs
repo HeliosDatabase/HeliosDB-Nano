@@ -6,6 +6,7 @@
 //! [`AttachedSession`]. In-process-only commands (`\stats`, `\dump`, …) are
 //! refused cleanly with [`super::session::attached_refusal`].
 
+use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,6 +54,7 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
     }
     let mut display = DisplaySettings::from_config(config);
     let mut show_timing = config.show_timing;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
 
     if !quiet {
         println!();
@@ -116,6 +118,7 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
                             &mut show_timing,
                             &mut pipe_mode,
                             &mut pipe_echo,
+                            &mut vars,
                             &editor_state,
                             interactive,
                         ) {
@@ -135,6 +138,7 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
                     show_timing,
                     pipe_mode,
                     pipe_echo,
+                    &vars,
                     &editor_state,
                     interactive,
                     &mut editor,
@@ -170,6 +174,7 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
                         show_timing,
                         pipe_mode,
                         pipe_echo,
+                        &vars,
                         &editor_state,
                         interactive,
                         &mut editor,
@@ -199,6 +204,7 @@ pub fn run_attached_shell(session: &AttachedSession, config: &ReplConfig, quiet:
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_attached_meta(
     session: &AttachedSession,
     trimmed: &str,
@@ -206,6 +212,7 @@ fn handle_attached_meta(
     show_timing: &mut bool,
     pipe_mode: &mut bool,
     pipe_echo: &mut bool,
+    vars: &mut BTreeMap<String, String>,
     editor_state: &Arc<Mutex<SharedEditorState>>,
     interactive: bool,
 ) -> bool {
@@ -235,6 +242,15 @@ fn handle_attached_meta(
         }
         _ if apply_display_command(display, &command) => return false,
         _ => {}
+    }
+    let mut stdout = std::io::stdout();
+    match super::commands::apply_variable_command(vars, &command, &mut stdout) {
+        Ok(true) => return false,
+        Ok(false) => {}
+        Err(msg) => {
+            eprintln!("{}", formatter::format_error(&msg));
+            return false;
+        }
     }
 
     let col_lookup =
@@ -347,6 +363,7 @@ fn run_all(
     show_timing: bool,
     pipe_mode: bool,
     pipe_echo: bool,
+    vars: &BTreeMap<String, String>,
     editor_state: &Arc<Mutex<SharedEditorState>>,
     interactive: bool,
     editor: &mut Editor<ReplEditorHelper, FileHistory>,
@@ -360,10 +377,11 @@ fn run_all(
         if interactive {
             let _ = editor.add_history_entry(sql);
         }
+        let expanded = super::commands::expand_variables(sql, vars);
         let col_lookup = |rel: &str| -> Option<Vec<String>> {
             editor_state.lock().ok().and_then(|g| g.catalog.column_names_of(rel))
         };
-        let effective = match desugar_if_pipe(sql, pipe_mode, Some(&col_lookup)) {
+        let effective = match desugar_if_pipe(&expanded, pipe_mode, Some(&col_lookup)) {
             Ok(s) => {
                 if pipe_echo && matches!(&s, std::borrow::Cow::Owned(_)) {
                     println!("-- SQL: {s};");

@@ -525,23 +525,6 @@ const KNOWN_SECTIONS: &[&str] = &[
 /// does not gets nothing. This table is the one place to shrink when a key
 /// is wired.
 pub const INERT_KEYS: &[(&str, &str)] = &[
-    (
-        "server.tls_enabled",
-        "the PostgreSQL listener takes --tls-cert/--tls-key; the key is read only as the fallback for the replication port",
-    ),
-    (
-        "server.tls_cert_path",
-        "the PostgreSQL listener takes --tls-cert; the key is read only as the fallback for the replication port",
-    ),
-    (
-        "server.tls_key_path",
-        "the PostgreSQL listener takes --tls-key; the key is read only as the fallback for the replication port",
-    ),
-    ("server.tls_post_quantum", "the --tls-post-quantum flag is authoritative"),
-    ("server.mysql_tls_enabled", "the MySQL listener takes --mysql-tls-cert/--mysql-tls-key"),
-    ("server.mysql_tls_cert_path", "the MySQL listener takes --mysql-tls-cert"),
-    ("server.mysql_tls_key_path", "the MySQL listener takes --mysql-tls-key"),
-    ("server.mysql_tls_post_quantum", "the --mysql-tls-post-quantum flag is authoritative"),
     ("performance.simd_enabled", "nothing reads it"),
     ("performance.parallel_query", "nothing reads it"),
     ("optimizer.enabled", "the optimizer builds its own defaults and does not read this section"),
@@ -554,8 +537,6 @@ pub const INERT_KEYS: &[(&str, &str)] = &[
     ("optimizer.random_page_cost", "the optimizer builds its own defaults and does not read this section"),
     ("optimizer.cpu_tuple_cost", "the optimizer builds its own defaults and does not read this section"),
     ("optimizer.cpu_index_tuple_cost", "the optimizer builds its own defaults and does not read this section"),
-    ("authentication.enabled", "`start` takes the method from --auth; this section is not read"),
-    ("authentication.method", "`start` takes the method from --auth; this section is not read"),
     ("authentication.jwt_secret", "JWT authentication is not served by `start`"),
     ("authentication.jwt_expiration_secs", "JWT authentication is not served by `start`"),
     ("authentication.password_hash_algorithm", "nothing reads it"),
@@ -563,6 +544,90 @@ pub const INERT_KEYS: &[(&str, &str)] = &[
     (
         "storage.partition_policy",
         "declarative partitioning is built in from 5.0; this pre-5.0 switch has no effect",
+    ),
+    (
+        "compression.default_type",
+        "use [storage] compression instead; this legacy section is not wired to storage",
+    ),
+    (
+        "compression.level",
+        "use [storage] compression instead; this legacy section is not wired to storage",
+    ),
+    (
+        "compression.enable_alp",
+        "nothing reads it; [compression] is not wired to storage",
+    ),
+    (
+        "compression.enable_fsst",
+        "nothing reads it; [compression] is not wired to storage",
+    ),
+    (
+        "compression.min_size_bytes",
+        "nothing reads it; [compression] is not wired to storage",
+    ),
+    ("session.cleanup_interval_secs", "nothing reads it"),
+    ("locks.deadlock_check_interval_ms", "nothing reads it"),
+    ("locks.max_lock_holders", "nothing reads it"),
+    ("resource_quotas.max_concurrent_queries", "nothing reads it"),
+    (
+        "resource_quotas.query_timeout_secs",
+        "use [performance] query_timeout_secs or [storage] query_timeout_ms instead; nothing reads this key",
+    ),
+    (
+        "audit.log_ddl",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.log_dml",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.log_select",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.log_transactions",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.log_auth",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.retention_days",
+        "applies only to the library-only in-DB AuditLogger; use `[audit] max_segments` for the server file log",
+    ),
+    (
+        "audit.async_buffer_size",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.enable_checksums",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log always SHA-256 chains",
+    ),
+    (
+        "audit.max_query_length",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.capture_metadata.capture_client_ip",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.capture_metadata.capture_application_name",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.capture_metadata.capture_database_name",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.capture_metadata.capture_execution_time",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.capture_metadata.capture_custom_fields",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
     ),
 ];
 
@@ -1577,15 +1642,28 @@ pub struct StorageConfig {
     /// mutation materializes the real `v:`. Only meaningful with
     /// `time_travel_enabled = true` (no version chain is written otherwise).
     ///
-    /// Default: false. Enabling it is a ONE-WAY, release-noted decision: a row
+    /// Default: true on fresh stores (disabled on legacy pre-Phase-0 stores
+    /// lacking the `w3_2_elide_used` sentinel unless `elide_latest_version_on_existing`
+    /// is set). Enabling it is a ONE-WAY, release-noted decision: a row
     /// written elided cannot be read by a binary that predates W3.2 (its `AS OF`
     /// at the insert timestamp of a never-mutated elided row mis-resolves — see
     /// `W3_2_DESIGN.md` §4). The downgrade escape hatch is dump/restore, which
     /// re-serializes through logical row values and is format-agnostic. The flag
     /// is per-row and durable, so toggling this off leaves already-elided rows
     /// elided (no migration) and stops eliding new inserts.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub elide_latest_version: bool,
+    /// Opt-in to enable `elide_latest_version` when opening an existing store
+    /// that does not yet carry the `w3_2_elide_used` sentinel.
+    ///
+    /// Default: false (preserves existing pre-Phase-0 stores unchanged).
+    #[serde(default)]
+    pub elide_latest_version_on_existing: bool,
+    /// Opt-in to write rows using slotted `RowFormatV2` (dual-read is always active).
+    ///
+    /// Default: false (staged behind opt-in flag while storage upgrade path is finalized).
+    #[serde(default)]
+    pub row_format_v2: bool,
     /// Query timeout in milliseconds (None for unlimited)
     ///
     /// If set, queries that exceed this duration will be automatically
@@ -2219,8 +2297,10 @@ impl Default for StorageConfig {
             wal_sync_mode: WalSyncModeConfig::Sync, // Safest default for single-user workloads
             cache_size: 512 * 1024 * 1024,          // 512 MB
             compression: CompressionType::Zstd,
-            time_travel_enabled: true,   // Enable by default for zero-config transparency
-            elide_latest_version: false, // W3.2: single-copy latest version OFF by default (one-way door)
+            time_travel_enabled: true,              // Enable by default for zero-config transparency
+            elide_latest_version: true,             // W3.2 / N-L17: single-copy latest version ON by default for fresh stores
+            elide_latest_version_on_existing: false, // Preserve existing pre-Phase-0 stores unless opted in
+            row_format_v2: false,                   // N-L17 Phase 1: dual-read active, writes opt-in
             query_timeout_ms: None,      // Unlimited by default
             statement_timeout_ms: None,  // Unlimited by default
             transaction_isolation: TransactionIsolation::ReadCommitted, // PostgreSQL default
@@ -4085,11 +4165,23 @@ mod tests {
             assert!(!reason.is_empty(), "{path} needs a reason");
             let (section, key) = path.split_once('.').unwrap();
             let value = match key {
-                k if k.ends_with("_secs") || k.ends_with("_threads") || k.ends_with("_port") => "1",
+                k if k.ends_with("_secs")
+                    || k.ends_with("_threads")
+                    || k.ends_with("_port")
+                    || k.ends_with("_bytes")
+                    || k.ends_with("_ms")
+                    || k.ends_with("_days")
+                    || k.ends_with("_size")
+                    || k.ends_with("_length") =>
+                {
+                    "10"
+                }
                 k if k.contains("cost") => "1.0",
                 k if k.ends_with("_path") || k.ends_with("_file") || k == "jwt_secret" || k.ends_with("_url") => {
                     "\"x\""
                 }
+                "level" | "max_lock_holders" | "max_concurrent_queries" => "3",
+                "default_type" => "\"Zstd\"",
                 "method" => "\"trust\"",
                 "partition_policy" => "\"warn\"",
                 "password_hash_algorithm" => "\"argon2\"",

@@ -28,6 +28,7 @@ pub mod functions;
 pub mod graph_functions;
 pub mod hybrid_search_fn;
 pub(crate) mod index_form_plan; // CREATE INDEX: multi-column keys, partial predicates, expression keys
+pub mod index_recommender; // Workload-driven index recommendation engine (N-L03)
 pub mod interpolate; // Shared `$`-placeholder scanner + SQL-literal renderer for routine bodies
 pub mod json_sql_std; // SQL:2023 / PG 18 SQL/JSON syntax & JSON_TABLE
 pub mod jsonpath; // RFC 9535 / SQL:2023 JSONPath extensions & syntax validation
@@ -73,16 +74,8 @@ pub mod udf_bridge;
 
 // EXPLAIN modules (Week 7-8)
 pub mod explain;
-pub mod explain_advanced;
-pub mod explain_api;
-pub mod explain_integrations;
-pub mod explain_interactive;
-pub mod explain_optimizer;
 pub mod explain_options;
-pub mod explain_production;
 pub mod explain_storage;
-pub mod explain_transaction;
-pub mod explain_webui;
 
 // Phase 3: SQL Extensions for branching, time-travel, and MVs
 pub mod phase3;
@@ -96,8 +89,8 @@ pub use constraints::{
 pub use evaluator::Evaluator;
 pub use executor::Executor;
 pub use logical_plan::{
-    AggregateFunction, AsOfClause, BinaryOperator, JoinType, LogicalExpr, LogicalPlan, TriggerCharacteristics,
-    TriggerType, UnaryOperator,
+    iterative_drop_logical_plan, AggregateFunction, AsOfClause, BinaryOperator, JoinType, LogicalExpr, LogicalPlan,
+    SafeLogicalPlan, TriggerCharacteristics, TriggerType, UnaryOperator,
 };
 pub use parser::Parser;
 pub use planner::Planner;

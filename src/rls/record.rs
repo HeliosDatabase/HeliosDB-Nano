@@ -34,11 +34,17 @@ pub const TENANT_PREFIX: &str = "meta:tenant:";
 /// Key family of the tenant plans. Empty until a plan is first changed; from
 /// then on it holds every plan, the built-in ones included.
 pub const PLAN_PREFIX: &str = "meta:tenantplan:";
+/// Key family of persistent tenant CDC change logs (`N-W03`).
+pub const TCDC_PREFIX: &str = "meta:tcdc:";
+/// Key family of persistent tenant migration state records (`N-L06`).
+pub const TMIG_PREFIX: &str = "meta:tmig:";
 
 const POLICY_MAGIC: &[u8; 4] = b"RLP1";
 const ROWSEC_MAGIC: &[u8; 4] = b"RLT1";
 const TENANT_MAGIC: &[u8; 4] = b"TNT1";
 const PLAN_MAGIC: &[u8; 4] = b"TPL1";
+const TCDC_MAGIC: &[u8; 4] = b"TCD1";
+const TMIG_MAGIC: &[u8; 4] = b"TMG1";
 const FORMAT_VERSION: u8 = 1;
 
 /// The command a policy is for.
@@ -248,6 +254,37 @@ pub fn owner_key(incarnation: u64) -> Vec<u8> {
     format!("{OWNER_PREFIX}{incarnation:016x}").into_bytes()
 }
 
+/// Persistent tenant migration state record (`meta:tmig:{src}:{dst}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicationTargetRecord {
+    pub source_tenant_id: String,
+    pub target_tenant_id: String,
+    pub migration_state: String,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    pub changes_replicated: u64,
+    pub total_changes: u64,
+    #[serde(default)]
+    pub source_checksum: Option<String>,
+    #[serde(default)]
+    pub target_checksum: Option<String>,
+    #[serde(default)]
+    pub last_lsn: Option<u64>,
+    #[serde(default)]
+    pub resume_table: Option<String>,
+    #[serde(default)]
+    pub resume_row_id: Option<u64>,
+    #[serde(default)]
+    pub cdc_high_water: Option<u64>,
+    #[serde(default)]
+    pub snapshot_max_row_ids: std::collections::HashMap<String, u64>,
+    #[serde(default)]
+    pub snapshot_complete: bool,
+    pub started_at: String,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+}
+
 /// `meta:tenant:{uuid}`.
 pub fn tenant_key(id: &str) -> Vec<u8> {
     format!("{TENANT_PREFIX}{id}").into_bytes()
@@ -256,6 +293,31 @@ pub fn tenant_key(id: &str) -> Vec<u8> {
 /// `meta:tenantplan:{plan}`.
 pub fn plan_key(id: &str) -> Vec<u8> {
     format!("{PLAN_PREFIX}{id}").into_bytes()
+}
+
+/// `meta:tcdc:{tenant_id}:{seq:020}` (20-digit zero-padded big-endian decimal).
+pub fn tcdc_key(tenant_id: &str, seq: u64) -> Vec<u8> {
+    format!("{TCDC_PREFIX}{tenant_id}:{seq:020}").into_bytes()
+}
+
+/// Prefix for a single tenant's CDC records: `meta:tcdc:{tenant_id}:`.
+pub fn tcdc_tenant_prefix(tenant_id: &str) -> String {
+    format!("{TCDC_PREFIX}{tenant_id}:")
+}
+
+/// Split a `meta:tcdc:` suffix `{tenant_id}:{seq:020}`.
+pub fn split_tcdc_suffix(suffix: &str) -> Option<(&str, u64)> {
+    let (tenant_id, seq_str) = suffix.rsplit_once(':')?;
+    if tenant_id.is_empty() {
+        return None;
+    }
+    let seq = seq_str.parse::<u64>().ok()?;
+    Some((tenant_id, seq))
+}
+
+/// `meta:tmig:{source_id}:{target_id}`.
+pub fn tmig_key(source_id: &str, target_id: &str) -> Vec<u8> {
+    format!("{TMIG_PREFIX}{source_id}:{target_id}").into_bytes()
 }
 
 /// The incarnation id in a `meta:rowsec:` / `meta:relowner:` key suffix.
@@ -321,6 +383,22 @@ pub fn encode_plan(plan: &PlanRecord) -> Result<Vec<u8>> {
 
 pub fn decode_plan(bytes: &[u8]) -> Result<PlanRecord> {
     decode(PLAN_MAGIC, bytes, "tenant plan")
+}
+
+pub fn encode_tcdc<T: Serialize>(event: &T) -> Result<Vec<u8>> {
+    encode(TCDC_MAGIC, event, "tenant cdc")
+}
+
+pub fn decode_tcdc<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T> {
+    decode(TCDC_MAGIC, bytes, "tenant cdc")
+}
+
+pub fn encode_tmig(target: &ReplicationTargetRecord) -> Result<Vec<u8>> {
+    encode(TMIG_MAGIC, target, "tenant migration")
+}
+
+pub fn decode_tmig(bytes: &[u8]) -> Result<ReplicationTargetRecord> {
+    decode(TMIG_MAGIC, bytes, "tenant migration")
 }
 
 #[cfg(test)]

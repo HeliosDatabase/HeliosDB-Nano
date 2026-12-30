@@ -974,12 +974,98 @@ impl SimdPredicateFilteringEngine {
         result
     }
 
+    /// Evaluate an `Int4` scalar comparison over a slice of `Tuple`s using
+    /// `filter_int32_batch_simd` (AVX2 on `x86_64`), returning matching tuple indices.
+    /// `Value::Null` (or non-`Int4`) entries never match.
+    pub fn filter_tuples_int32_simd_indices(
+        &self,
+        tuples: &[Tuple],
+        col_idx: usize,
+        op: FilterOp,
+        compare_value: i32,
+    ) -> Vec<usize> {
+        let mut dense_vals = Vec::with_capacity(tuples.len());
+        let mut dense_to_tuple_idx = Vec::with_capacity(tuples.len());
+        let mut all_dense = true;
+        for (idx, tuple) in tuples.iter().enumerate() {
+            if let Some(Value::Int4(v)) = tuple.values.get(col_idx) {
+                dense_vals.push(*v);
+                if !all_dense {
+                    dense_to_tuple_idx.push(idx);
+                }
+            } else if all_dense {
+                dense_to_tuple_idx.extend(0..idx);
+                all_dense = false;
+            }
+        }
+        if dense_vals.is_empty() {
+            return Vec::new();
+        }
+        let res = self.filter_int32_batch_simd(&dense_vals, op, compare_value);
+        if all_dense {
+            res.matched_indices
+        } else {
+            res.matched_indices
+                .into_iter()
+                .filter_map(|dense_i| dense_to_tuple_idx.get(dense_i).copied())
+                .collect()
+        }
+    }
+
     /// Filter a batch of tuples using analyzed predicates
     // SAFETY: idx is bounds-checked (< tuple.values.len()) before indexing.
     #[allow(clippy::indexing_slicing)]
     pub fn filter_batch(&self, tuples: &[Tuple], predicates: &[AnalyzedPredicate], schema: &Schema) -> Vec<Tuple> {
         let start = std::time::Instant::now();
         let input_count = tuples.len();
+
+        // Dispatch Int4 scalar predicates through AVX2 `filter_int32_batch_simd`.
+        if tuples.len() >= 8 {
+            if let Some((simd_pos, col_idx, op, cmp_val)) = predicates.iter().enumerate().find_map(|(pos, pred)| {
+                let filter_op = pred.op.to_filter_op()?;
+                if !matches!(
+                    filter_op,
+                    FilterOp::Eq | FilterOp::NotEq | FilterOp::Lt | FilterOp::LtEq | FilterOp::Gt | FilterOp::GtEq
+                ) {
+                    return None;
+                }
+                let col_idx = schema.columns.iter().position(|c| c.name == pred.column_name)?;
+                if schema.columns.get(col_idx)?.data_type != crate::DataType::Int4 {
+                    return None;
+                }
+                if let Value::Int4(v) = pred.value {
+                    Some((pos, col_idx, filter_op, v))
+                } else {
+                    None
+                }
+            }) {
+                let matched = self.filter_tuples_int32_simd_indices(tuples, col_idx, op, cmp_val);
+                let mut result = Vec::with_capacity(matched.len());
+                for idx in matched {
+                    let tuple = &tuples[idx];
+                    let rest_ok = predicates.iter().enumerate().all(|(pos, pred)| {
+                        if pos == simd_pos {
+                            return true;
+                        }
+                        if let Some(cidx) = schema.columns.iter().position(|c| c.name == pred.column_name) {
+                            if cidx < tuple.values.len() {
+                                return self.evaluate_predicate(&tuple.values[cidx], pred);
+                            }
+                        }
+                        false
+                    });
+                    if rest_ok {
+                        result.push(tuple.clone());
+                    }
+                }
+                let mut stats = self.stats.write();
+                stats.total_filters += 1;
+                stats.total_rows_filtered += input_count as u64;
+                stats.total_rows_matched += result.len() as u64;
+                stats.total_filter_time_micros += start.elapsed().as_micros() as u64;
+                return result;
+            }
+        }
 
         let result: Vec<Tuple> = tuples
             .iter()
@@ -1017,7 +1103,7 @@ impl SimdPredicateFilteringEngine {
     fn evaluate_predicate(&self, value: &Value, pred: &AnalyzedPredicate) -> bool {
         match pred.op {
             PredicateOp::Eq => value == &pred.value,
-            PredicateOp::NotEq => value != &pred.value,
+            PredicateOp::NotEq => !matches!(value, Value::Null) && value != &pred.value,
             PredicateOp::Lt => self.value_lt(value, &pred.value),
             PredicateOp::LtEq => self.value_le(value, &pred.value),
             PredicateOp::Gt => self.value_gt(value, &pred.value),
@@ -1032,6 +1118,7 @@ impl SimdPredicateFilteringEngine {
 
     fn value_lt(&self, a: &Value, b: &Value) -> bool {
         match (a, b) {
+            (Value::Int4(a), Value::Int4(b)) => a < b,
             (Value::Int8(a), Value::Int8(b)) => a < b,
             (Value::Float8(a), Value::Float8(b)) => {
                 crate::sql::evaluator::cmp_pg_f64(*a, *b) == std::cmp::Ordering::Less
@@ -1044,6 +1131,7 @@ impl SimdPredicateFilteringEngine {
 
     fn value_le(&self, a: &Value, b: &Value) -> bool {
         match (a, b) {
+            (Value::Int4(a), Value::Int4(b)) => a <= b,
             (Value::Int8(a), Value::Int8(b)) => a <= b,
             (Value::Float8(a), Value::Float8(b)) => {
                 crate::sql::evaluator::cmp_pg_f64(*a, *b) != std::cmp::Ordering::Greater
@@ -1056,6 +1144,7 @@ impl SimdPredicateFilteringEngine {
 
     fn value_gt(&self, a: &Value, b: &Value) -> bool {
         match (a, b) {
+            (Value::Int4(a), Value::Int4(b)) => a > b,
             (Value::Int8(a), Value::Int8(b)) => a > b,
             (Value::Float8(a), Value::Float8(b)) => {
                 crate::sql::evaluator::cmp_pg_f64(*a, *b) == std::cmp::Ordering::Greater
@@ -1068,6 +1157,7 @@ impl SimdPredicateFilteringEngine {
 
     fn value_ge(&self, a: &Value, b: &Value) -> bool {
         match (a, b) {
+            (Value::Int4(a), Value::Int4(b)) => a >= b,
             (Value::Int8(a), Value::Int8(b)) => a >= b,
             (Value::Float8(a), Value::Float8(b)) => {
                 crate::sql::evaluator::cmp_pg_f64(*a, *b) != std::cmp::Ordering::Less
@@ -1274,5 +1364,73 @@ mod tests {
 
         let result = engine.filter_and_predicates(&rows, &predicates);
         assert_eq!(result.matched_count, 2); // rows 1 and 3 (5, active) and (15, active)
+    }
+
+    #[test]
+    fn test_filter_int32_batch_simd_all_ops_boundaries_and_lengths() {
+        let engine = SimdPredicateFilteringEngine::new();
+        let ops = [
+            FilterOp::Eq,
+            FilterOp::NotEq,
+            FilterOp::Lt,
+            FilterOp::LtEq,
+            FilterOp::Gt,
+            FilterOp::GtEq,
+        ];
+        let cmp_targets = [i32::MIN, -1, 0, 7, i32::MAX];
+        for len in [0usize, 1, 7, 8, 9, 63, 64, 65] {
+            let mut values = Vec::with_capacity(len);
+            for i in 0..len {
+                let v = match i % 6 {
+                    0 => i32::MIN,
+                    1 => i32::MAX,
+                    2 => -1,
+                    3 => 0,
+                    4 => 7,
+                    _ => (i as i32) - 20,
+                };
+                values.push(v);
+            }
+            for &op in &ops {
+                for &target in &cmp_targets {
+                    let simd_res = engine.filter_int32_batch_simd(&values, op, target);
+                    let mut scalar_res = FilterResult::empty();
+                    engine.filter_int32_scalar(&values, op, target, &mut scalar_res);
+                    assert_eq!(
+                        simd_res.matched_indices, scalar_res.matched_indices,
+                        "mismatch for len={len}, op={op:?}, target={target}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_filter_batch_int4_dispatches_simd_and_handles_nulls() {
+        let engine = SimdPredicateFilteringEngine::new();
+        let schema = Schema::new(vec![crate::Column::new("v", crate::DataType::Int4)]);
+        let mut tuples = Vec::new();
+        for i in 0..20 {
+            if i % 5 == 0 {
+                tuples.push(Tuple::new(vec![Value::Null]));
+            } else {
+                tuples.push(Tuple::new(vec![Value::Int4(i)]));
+            }
+        }
+        let pred = AnalyzedPredicate {
+            column_name: "v".to_string(),
+            column_index: 0,
+            op: PredicateOp::NotEq,
+            value: Value::Int4(7),
+            value2: None,
+            value_list: Vec::new(),
+            selectivity: 0.9,
+            can_use_bloom: false,
+            can_use_zone_map: false,
+        };
+        let filtered = engine.filter_batch(&tuples, &[pred], &schema);
+        // 20 rows: indices 0,5,10,15 are NULL (4 rows), index 7 == 7 (1 row) => 15 rows remain.
+        assert_eq!(filtered.len(), 15);
+        assert!(filtered.iter().all(|t| matches!(t.values[0], Value::Int4(v) if v != 7)));
     }
 }

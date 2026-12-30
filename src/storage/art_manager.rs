@@ -1215,6 +1215,22 @@ impl ArtIndexManager {
         entries: &[(Vec<u8>, Vec<u64>)],
         dense_int_width: Option<usize>,
     ) -> ArtResult<usize> {
+        let empty = std::collections::HashSet::new();
+        let (loaded, _) = self.load_index_entries_excluding(name, entries, dense_int_width, &empty)?;
+        Ok(loaded)
+    }
+
+    /// Bulk-load snapshot entries while excluding any `row_id` present in
+    /// `excluded_row_ids` (used by WAL-tail incremental crash recovery so
+    /// post-checkpoint modified/deleted rows are re-inserted cleanly from
+    /// their post-crash RocksDB state). Returns `(entries_loaded, max_row_id)`.
+    pub fn load_index_entries_excluding(
+        &self,
+        name: &str,
+        entries: &[(Vec<u8>, Vec<u64>)],
+        dense_int_width: Option<usize>,
+        excluded_row_ids: &std::collections::HashSet<u64>,
+    ) -> ArtResult<(usize, Option<u64>)> {
         let entry = {
             let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
             indexes
@@ -1238,12 +1254,19 @@ impl ArtIndexManager {
             }
         }
         let mut loaded = 0usize;
+        let mut max_row_id: Option<u64> = None;
         for (key, row_ids) in entries {
-            for row_id in row_ids {
-                tree.insert(key, *row_id)?;
+            let mut inserted_for_key = false;
+            for &row_id in row_ids {
+                max_row_id = Some(max_row_id.map_or(row_id, |m| m.max(row_id)));
+                if excluded_row_ids.contains(&row_id) {
+                    continue;
+                }
+                tree.insert(key, row_id)?;
                 loaded += 1;
+                inserted_for_key = true;
             }
-            if entry.index_type == ArtIndexType::PrimaryKey {
+            if inserted_for_key && entry.index_type == ArtIndexType::PrimaryKey {
                 if let Some(width) = dense_int_width {
                     if key.len() == width {
                         if let Some(value) = decode_int_key(key, width) {
@@ -1253,7 +1276,7 @@ impl ArtIndexManager {
                 }
             }
         }
-        Ok(loaded)
+        Ok((loaded, max_row_id))
     }
 
     /// Generate index name for a primary key

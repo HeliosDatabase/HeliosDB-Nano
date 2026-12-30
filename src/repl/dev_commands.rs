@@ -715,6 +715,17 @@ pub fn try_execute_attached_dictionary_meta(
             print_session_query(session, "Indexes:", &sql, "No indexes found.", out)?;
             Ok(DevCommandOutcome::Handled)
         }
+        M::RecommendIndexes(table) => {
+            let sql = match table {
+                Some(t) => format!(
+                    "SELECT table_name, columns, index_type, roi_score, create_statement, reason FROM heliosdb_recommend_indexes({}) ORDER BY roi_score DESC",
+                    sql_lit(t)
+                ),
+                None => "SELECT table_name, columns, index_type, roi_score, create_statement, reason FROM heliosdb_recommend_indexes() ORDER BY roi_score DESC".to_string(),
+            };
+            print_session_query(session, "Index Recommendations:", &sql, "No index recommendations.", out)?;
+            Ok(DevCommandOutcome::Handled)
+        }
         M::ListBranches => {
             print_session_query(
                 session,
@@ -760,6 +771,20 @@ pub fn try_execute_attached_dictionary_meta(
         }
         M::Admin(words) => {
             execute_attached_admin(session, words, out)?;
+            Ok(DevCommandOutcome::Handled)
+        }
+        M::ChangePassword(user) => {
+            let target_user = super::commands::resolve_password_target_user(session, user.as_deref());
+            let Some(password) = super::commands::read_new_password(&target_user) else {
+                return Err(Error::Generic(format!(
+                    "\\password requires an interactive terminal to change password for '{target_user}'"
+                )));
+            };
+            session.run_statement(&super::commands::build_alter_role_password_sql(
+                &target_user,
+                &password,
+            ))?;
+            let _ = writeln!(out, "Password of '{target_user}' changed.");
             Ok(DevCommandOutcome::Handled)
         }
         _ => Ok(DevCommandOutcome::NotHandled),

@@ -115,6 +115,8 @@ fn quoted_len(s: &str, escape_string: bool) -> Option<usize> {
     }
 }
 
+const MAX_PROCEDURAL_NESTING_DEPTH: usize = 32;
+
 /// Procedural language parser
 pub struct ProceduralParser {
     /// Current dialect (Auto for auto-detection)
@@ -129,6 +131,8 @@ pub struct ProceduralParser {
     col: usize,
     /// Statement lists that are open around the current position
     nesting: usize,
+    /// Current block/control-flow nesting depth
+    depth: usize,
 }
 
 impl ProceduralParser {
@@ -141,7 +145,31 @@ impl ProceduralParser {
             line: 1,
             col: 1,
             nesting: 0,
+            depth: 0,
         }
+    }
+
+    fn check_nesting_depth(&self) -> Result<()> {
+        if self.depth >= MAX_PROCEDURAL_NESTING_DEPTH {
+            return Err(Error::sql_state(
+                "54001",
+                "procedural block exceeds maximum nesting depth",
+            ));
+        }
+        Ok(())
+    }
+
+    fn with_nested_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth + 1 >= MAX_PROCEDURAL_NESTING_DEPTH {
+            return Err(Error::sql_state(
+                "54001",
+                "procedural block exceeds maximum nesting depth",
+            ));
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     /// Create parser with specific dialect
@@ -287,6 +315,7 @@ impl ProceduralParser {
 
     /// Parse a procedural block (BEGIN...END)
     pub fn parse_block(&mut self) -> Result<ProceduralBlock> {
+        self.check_nesting_depth()?;
         let mut block = ProceduralBlock::new();
 
         self.skip_whitespace();
@@ -643,9 +672,16 @@ impl ProceduralParser {
 
     /// A nested `[<<label>>] [DECLARE …] BEGIN … END;` block.
     fn parse_nested_block(&mut self) -> Result<ProceduralStatement> {
+        if self.depth + 1 >= MAX_PROCEDURAL_NESTING_DEPTH {
+            return Err(Error::sql_state(
+                "54001",
+                "procedural block exceeds maximum nesting depth",
+            ));
+        }
         let mut nested_parser = ProceduralParser::new(self.rest());
         nested_parser.dialect = self.dialect;
         nested_parser.nesting = self.nesting;
+        nested_parser.depth = self.depth + 1;
         let block = nested_parser.parse_block()?;
         let consumed = nested_parser.pos;
         self.advance_bytes(consumed);
@@ -667,222 +703,234 @@ impl ProceduralParser {
 
     /// Parse IF statement
     fn parse_if_statement(&mut self) -> Result<ProceduralStatement> {
-        self.skip_whitespace();
-        let condition = self.parse_expression(Stops::keywords(&["THEN"]))?;
+        self.with_nested_depth(|this| {
+            this.skip_whitespace();
+            let condition = this.parse_expression(Stops::keywords(&["THEN"]))?;
 
-        self.skip_whitespace();
-        self.expect_keyword("THEN")?;
+            this.skip_whitespace();
+            this.expect_keyword("THEN")?;
 
-        let then_block = self.parse_statements_until(&["ELSIF", "ELSEIF", "ELSE", "END"])?;
+            let then_block = this.parse_statements_until(&["ELSIF", "ELSEIF", "ELSE", "END"])?;
 
-        let mut elsif_branches = Vec::new();
-        while self.try_keyword("ELSIF") || self.try_keyword("ELSEIF") {
-            self.skip_whitespace();
-            let elsif_cond = self.parse_expression(Stops::keywords(&["THEN"]))?;
-            self.skip_whitespace();
-            self.expect_keyword("THEN")?;
-            let elsif_stmts = self.parse_statements_until(&["ELSIF", "ELSEIF", "ELSE", "END"])?;
-            elsif_branches.push((elsif_cond, elsif_stmts));
-        }
+            let mut elsif_branches = Vec::new();
+            while this.try_keyword("ELSIF") || this.try_keyword("ELSEIF") {
+                this.skip_whitespace();
+                let elsif_cond = this.parse_expression(Stops::keywords(&["THEN"]))?;
+                this.skip_whitespace();
+                this.expect_keyword("THEN")?;
+                let elsif_stmts = this.parse_statements_until(&["ELSIF", "ELSEIF", "ELSE", "END"])?;
+                elsif_branches.push((elsif_cond, elsif_stmts));
+            }
 
-        let else_block = if self.try_keyword("ELSE") {
-            Some(self.parse_statements_until(&["END"])?)
-        } else {
-            None
-        };
+            let else_block = if this.try_keyword("ELSE") {
+                Some(this.parse_statements_until(&["END"])?)
+            } else {
+                None
+            };
 
-        self.finish_end("IF", None)?;
+            this.finish_end("IF", None)?;
 
-        Ok(ProceduralStatement::If {
-            condition,
-            then_block,
-            elsif_branches,
-            else_block,
+            Ok(ProceduralStatement::If {
+                condition,
+                then_block,
+                elsif_branches,
+                else_block,
+            })
         })
     }
 
     /// Parse WHILE statement
     fn parse_while_statement(&mut self, label: Option<String>) -> Result<ProceduralStatement> {
-        self.skip_whitespace();
-        let condition = self.parse_expression(Stops::keywords(&["LOOP"]))?;
+        self.with_nested_depth(|this| {
+            this.skip_whitespace();
+            let condition = this.parse_expression(Stops::keywords(&["LOOP"]))?;
 
-        self.skip_whitespace();
-        self.expect_keyword("LOOP")?;
+            this.skip_whitespace();
+            this.expect_keyword("LOOP")?;
 
-        let body = self.parse_statements_until(&["END"])?;
-        self.finish_end("LOOP", label.as_deref())?;
+            let body = this.parse_statements_until(&["END"])?;
+            this.finish_end("LOOP", label.as_deref())?;
 
-        Ok(ProceduralStatement::While { label, condition, body })
+            Ok(ProceduralStatement::While { label, condition, body })
+        })
     }
 
     /// Parse simple LOOP statement
     fn parse_loop_statement(&mut self, label: Option<String>) -> Result<ProceduralStatement> {
-        let body = self.parse_statements_until(&["END"])?;
-        self.finish_end("LOOP", label.as_deref())?;
-        Ok(ProceduralStatement::Loop { label, body })
+        self.with_nested_depth(|this| {
+            let body = this.parse_statements_until(&["END"])?;
+            this.finish_end("LOOP", label.as_deref())?;
+            Ok(ProceduralStatement::Loop { label, body })
+        })
     }
 
     /// Parse `REPEAT <statements> UNTIL <condition> END REPEAT [label];`
     fn parse_repeat_statement(&mut self, label: Option<String>) -> Result<ProceduralStatement> {
-        let body = self.parse_statements_until(&["UNTIL"])?;
-        self.skip_whitespace();
-        self.expect_keyword("UNTIL")?;
-        self.skip_whitespace();
-        let until_condition = self.parse_expression(Stops::keywords(&["END"]))?;
-        self.skip_whitespace();
-        self.finish_end("REPEAT", label.as_deref())?;
-        Ok(ProceduralStatement::Repeat {
-            label,
-            body,
-            until_condition,
+        self.with_nested_depth(|this| {
+            let body = this.parse_statements_until(&["UNTIL"])?;
+            this.skip_whitespace();
+            this.expect_keyword("UNTIL")?;
+            this.skip_whitespace();
+            let until_condition = this.parse_expression(Stops::keywords(&["END"]))?;
+            this.skip_whitespace();
+            this.finish_end("REPEAT", label.as_deref())?;
+            Ok(ProceduralStatement::Repeat {
+                label,
+                body,
+                until_condition,
+            })
         })
     }
 
     /// Parse `FOREACH <var> [SLICE <n>] IN ARRAY <expr> LOOP <body...> END LOOP [label];`
     fn parse_foreach_statement(&mut self, label: Option<String>) -> Result<ProceduralStatement> {
-        self.skip_whitespace();
-        let variable = self.parse_identifier()?;
-        self.skip_whitespace();
-        let slice = if self.try_keyword("SLICE") {
-            let n = self.parse_number().ok_or_else(|| {
-                Error::sql_parse(format!(
-                    "FOREACH SLICE expects an integer dimension at line {}, column {}",
-                    self.line, self.col
-                ))
-            })?;
-            u32::try_from(n).map_err(|_| Error::sql_parse("FOREACH SLICE must be non-negative"))?
-        } else {
-            0
-        };
-        self.skip_whitespace();
-        self.expect_keyword("IN")?;
-        self.skip_whitespace();
-        self.expect_keyword("ARRAY")?;
-        self.skip_whitespace();
-        let array_expr = self.parse_expression(Stops::keywords(&["LOOP"]))?;
-        self.skip_whitespace();
-        self.expect_keyword("LOOP")?;
-        let body = self.parse_statements_until(&["END"])?;
-        self.finish_end("LOOP", label.as_deref())?;
-        Ok(ProceduralStatement::ForEachArray {
-            label,
-            variable,
-            slice,
-            array_expr,
-            body,
+        self.with_nested_depth(|this| {
+            this.skip_whitespace();
+            let variable = this.parse_identifier()?;
+            this.skip_whitespace();
+            let slice = if this.try_keyword("SLICE") {
+                let n = this.parse_number().ok_or_else(|| {
+                    Error::sql_parse(format!(
+                        "FOREACH SLICE expects an integer dimension at line {}, column {}",
+                        this.line, this.col
+                    ))
+                })?;
+                u32::try_from(n).map_err(|_| Error::sql_parse("FOREACH SLICE must be non-negative"))?
+            } else {
+                0
+            };
+            this.skip_whitespace();
+            this.expect_keyword("IN")?;
+            this.skip_whitespace();
+            this.expect_keyword("ARRAY")?;
+            this.skip_whitespace();
+            let array_expr = this.parse_expression(Stops::keywords(&["LOOP"]))?;
+            this.skip_whitespace();
+            this.expect_keyword("LOOP")?;
+            let body = this.parse_statements_until(&["END"])?;
+            this.finish_end("LOOP", label.as_deref())?;
+            Ok(ProceduralStatement::ForEachArray {
+                label,
+                variable,
+                slice,
+                array_expr,
+                body,
+            })
         })
     }
 
     /// Parse FOR statement (numeric or query)
     fn parse_for_statement(&mut self, label: Option<String>) -> Result<ProceduralStatement> {
-        self.skip_whitespace();
-        let variable = self.parse_identifier()?;
+        self.with_nested_depth(|this| {
+            this.skip_whitespace();
+            let variable = this.parse_identifier()?;
 
-        self.skip_whitespace();
-        self.expect_keyword("IN")?;
-        self.skip_whitespace();
+            this.skip_whitespace();
+            this.expect_keyword("IN")?;
+            this.skip_whitespace();
 
-        if self.try_keyword("EXECUTE") {
-            self.skip_whitespace();
-            let sql_expression = self.parse_expression(Stops::keywords(&["USING", "LOOP"]))?;
-            self.skip_whitespace();
-            let mut using_parameters = Vec::new();
-            if self.try_keyword("USING") {
-                loop {
-                    self.skip_whitespace();
-                    let arg = self.parse_expression(Stops {
-                        comma: true,
-                        dotdot: false,
-                        keywords: &["LOOP"],
-                    })?;
-                    using_parameters.push(arg);
-                    self.skip_whitespace();
-                    if self.peek_char() == Some(',') {
-                        self.advance();
-                    } else {
-                        break;
+            if this.try_keyword("EXECUTE") {
+                this.skip_whitespace();
+                let sql_expression = this.parse_expression(Stops::keywords(&["USING", "LOOP"]))?;
+                this.skip_whitespace();
+                let mut using_parameters = Vec::new();
+                if this.try_keyword("USING") {
+                    loop {
+                        this.skip_whitespace();
+                        let arg = this.parse_expression(Stops {
+                            comma: true,
+                            dotdot: false,
+                            keywords: &["LOOP"],
+                        })?;
+                        using_parameters.push(arg);
+                        this.skip_whitespace();
+                        if this.peek_char() == Some(',') {
+                            this.advance();
+                        } else {
+                            break;
+                        }
                     }
                 }
+                this.skip_whitespace();
+                this.expect_keyword("LOOP")?;
+                let body = this.parse_statements_until(&["END"])?;
+                this.finish_end("LOOP", label.as_deref())?;
+                return Ok(ProceduralStatement::ForExecute {
+                    label,
+                    record_variable: variable,
+                    sql_expression,
+                    using_parameters,
+                    body,
+                });
             }
-            self.skip_whitespace();
-            self.expect_keyword("LOOP")?;
-            let body = self.parse_statements_until(&["END"])?;
-            self.finish_end("LOOP", label.as_deref())?;
-            return Ok(ProceduralStatement::ForExecute {
-                label,
-                record_variable: variable,
-                sql_expression,
-                using_parameters,
-                body,
-            });
-        }
 
-        let reverse = self.try_keyword("REVERSE");
-        self.skip_whitespace();
+            let reverse = this.try_keyword("REVERSE");
+            this.skip_whitespace();
 
-        // Check if this is a query FOR or numeric FOR
-        if !reverse
-            && (self.check_keyword("SELECT")
-                || self.check_keyword("WITH")
-                || self.peek_char() == Some('(')
-                || self.for_source_is_not_a_range())
-        {
-            // Query FOR
-            let query = self.scan_fragment(Stops::keywords(&["LOOP"]));
-            self.skip_whitespace();
-            self.expect_keyword("LOOP")?;
-            let body = self.parse_statements_until(&["END"])?;
-            self.finish_end("LOOP", label.as_deref())?;
+            // Check if this is a query FOR or numeric FOR
+            if !reverse
+                && (this.check_keyword("SELECT")
+                    || this.check_keyword("WITH")
+                    || this.peek_char() == Some('(')
+                    || this.for_source_is_not_a_range())
+            {
+                // Query FOR
+                let query = this.scan_fragment(Stops::keywords(&["LOOP"]));
+                this.skip_whitespace();
+                this.expect_keyword("LOOP")?;
+                let body = this.parse_statements_until(&["END"])?;
+                this.finish_end("LOOP", label.as_deref())?;
 
-            Ok(ProceduralStatement::ForQuery {
-                label,
-                record_variable: variable,
-                query,
-                body,
-            })
-        } else {
-            // Numeric FOR: `[REVERSE] first .. last [BY step] LOOP`
-            let lower_bound = self.parse_expression(Stops {
-                dotdot: true,
-                ..Stops::default()
-            })?;
-
-            self.skip_whitespace();
-            if !self.rest().starts_with("..") {
-                return Err(Error::sql_parse(format!(
-                    "Expected '..' in FOR loop at line {}, column {}",
-                    self.line, self.col
-                )));
-            }
-            self.advance_bytes(2);
-            self.skip_whitespace();
-
-            let upper_bound = self.parse_expression(Stops::keywords(&["LOOP", "BY"]))?;
-
-            self.skip_whitespace();
-            let step = if self.try_keyword("BY") {
-                self.skip_whitespace();
-                Some(self.parse_expression(Stops::keywords(&["LOOP"]))?)
+                Ok(ProceduralStatement::ForQuery {
+                    label,
+                    record_variable: variable,
+                    query,
+                    body,
+                })
             } else {
-                None
-            };
+                // Numeric FOR: `[REVERSE] first .. last [BY step] LOOP`
+                let lower_bound = this.parse_expression(Stops {
+                    dotdot: true,
+                    ..Stops::default()
+                })?;
 
-            self.skip_whitespace();
-            self.expect_keyword("LOOP")?;
+                this.skip_whitespace();
+                if !this.rest().starts_with("..") {
+                    return Err(Error::sql_parse(format!(
+                        "Expected '..' in FOR loop at line {}, column {}",
+                        this.line, this.col
+                    )));
+                }
+                this.advance_bytes(2);
+                this.skip_whitespace();
 
-            let body = self.parse_statements_until(&["END"])?;
-            self.finish_end("LOOP", label.as_deref())?;
+                let upper_bound = this.parse_expression(Stops::keywords(&["LOOP", "BY"]))?;
 
-            Ok(ProceduralStatement::ForNumeric {
-                label,
-                variable,
-                lower_bound,
-                upper_bound,
-                step,
-                reverse,
-                body,
-            })
-        }
+                this.skip_whitespace();
+                let step = if this.try_keyword("BY") {
+                    this.skip_whitespace();
+                    Some(this.parse_expression(Stops::keywords(&["LOOP"]))?)
+                } else {
+                    None
+                };
+
+                this.skip_whitespace();
+                this.expect_keyword("LOOP")?;
+
+                let body = this.parse_statements_until(&["END"])?;
+                this.finish_end("LOOP", label.as_deref())?;
+
+                Ok(ProceduralStatement::ForNumeric {
+                    label,
+                    variable,
+                    lower_bound,
+                    upper_bound,
+                    step,
+                    reverse,
+                    body,
+                })
+            }
+        })
     }
 
     /// `EXIT|CONTINUE [label] [WHEN condition];` — the optional label and
@@ -923,47 +971,49 @@ impl ProceduralParser {
     /// Parse a CASE statement: searched (`CASE WHEN cond THEN …`) or simple
     /// (`CASE operand WHEN value[, value …] THEN …`), ended by `END CASE`.
     fn parse_case_statement(&mut self) -> Result<ProceduralStatement> {
-        self.skip_whitespace();
-        let operand = if self.check_keyword("WHEN") {
-            None
-        } else {
-            Some(self.parse_expression(Stops::keywords(&["WHEN"]))?)
-        };
+        self.with_nested_depth(|this| {
+            this.skip_whitespace();
+            let operand = if this.check_keyword("WHEN") {
+                None
+            } else {
+                Some(this.parse_expression(Stops::keywords(&["WHEN"]))?)
+            };
 
-        let mut when_branches = Vec::new();
-        while self.try_keyword("WHEN") {
-            self.skip_whitespace();
-            let value = self.parse_expression(Stops::keywords(&["THEN"]))?;
-            self.skip_whitespace();
-            self.expect_keyword("THEN")?;
-            let stmts = self.parse_statements_until(&["WHEN", "ELSE", "END"])?;
-            when_branches.push((value, stmts));
-        }
-        if when_branches.is_empty() {
-            return Err(Error::sql_parse(format!(
-                "CASE statement needs at least one WHEN at line {}, column {}",
-                self.line, self.col
-            )));
-        }
+            let mut when_branches = Vec::new();
+            while this.try_keyword("WHEN") {
+                this.skip_whitespace();
+                let value = this.parse_expression(Stops::keywords(&["THEN"]))?;
+                this.skip_whitespace();
+                this.expect_keyword("THEN")?;
+                let stmts = this.parse_statements_until(&["WHEN", "ELSE", "END"])?;
+                when_branches.push((value, stmts));
+            }
+            if when_branches.is_empty() {
+                return Err(Error::sql_parse(format!(
+                    "CASE statement needs at least one WHEN at line {}, column {}",
+                    this.line, this.col
+                )));
+            }
 
-        let else_block = if self.try_keyword("ELSE") {
-            Some(self.parse_statements_until(&["END"])?)
-        } else {
-            None
-        };
+            let else_block = if this.try_keyword("ELSE") {
+                Some(this.parse_statements_until(&["END"])?)
+            } else {
+                None
+            };
 
-        self.finish_end("CASE", None)?;
+            this.finish_end("CASE", None)?;
 
-        Ok(match operand {
-            None => ProceduralStatement::Case {
-                when_branches,
-                else_block,
-            },
-            Some(operand) => ProceduralStatement::SimpleCase {
-                operand,
-                when_branches,
-                else_block,
-            },
+            Ok(match operand {
+                None => ProceduralStatement::Case {
+                    when_branches,
+                    else_block,
+                },
+                Some(operand) => ProceduralStatement::SimpleCase {
+                    operand,
+                    when_branches,
+                    else_block,
+                },
+            })
         })
     }
 
@@ -2448,5 +2498,33 @@ mod tests {
         );
         // A WITH-prefixed word is not WITH.
         assert!(ProceduralParser::split_select_into("WITHIN INTO v").is_none());
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn deeply_nested_procedural_blocks_reject_with_54001_on_2mib_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let source = format!("{} NULL; {}", "BEGIN ".repeat(500), "END; ".repeat(500));
+                let mut parser = ProceduralParser::new(&source);
+                let err = parser.parse_block().expect_err("500-deep BEGIN must reject");
+                assert_eq!(err.raised_sqlstate(), Some("54001"), "unexpected error: {err}");
+
+                let if_source = format!(
+                    "BEGIN {} NULL; {} END;",
+                    "IF TRUE THEN ".repeat(200),
+                    "END IF; ".repeat(200)
+                );
+                let mut if_parser = ProceduralParser::new(&if_source);
+                let if_err = if_parser.parse_block().expect_err("200-deep IF must reject");
+                assert_eq!(if_err.raised_sqlstate(), Some("54001"), "unexpected error: {if_err}");
+
+                let ok_source = format!("{} NULL; {}", "BEGIN ".repeat(15), "END; ".repeat(15));
+                let mut ok_parser = ProceduralParser::new(&ok_source);
+                ok_parser.parse_block().expect("15-deep BEGIN must parse cleanly");
+            })
+            .expect("spawn 2MiB procedural test thread");
+        handle.join().expect("2MiB procedural thread completed cleanly");
     }
 }

@@ -92,6 +92,11 @@ struct ParsedSeqOpts {
     cycle: bool,
 }
 
+const MAX_PLAN_JOIN_DEPTH: usize = 64;
+const MAX_PLAN_SET_OP_DEPTH: usize = 64;
+const MAX_PLAN_COMBINED_OPS: usize = 96;
+const MAX_VIEW_EXPANSION_DEPTH: usize = 16;
+
 /// Query planner
 pub struct Planner<'a> {
     catalog: Option<&'a Catalog<'a>>,
@@ -131,6 +136,11 @@ pub struct Planner<'a> {
     /// stack. Empty for a top-level statement; each nested view-expansion planner
     /// inherits the parent's chain plus the view it is about to expand.
     view_expansion_stack: Vec<String>,
+    initial_plan_join_ops: usize,
+    initial_plan_set_ops: usize,
+    plan_join_ops: Cell<usize>,
+    plan_set_ops: Cell<usize>,
+    statement_nesting: Cell<usize>,
     /// GH#29: the range-table stack, innermost query level last. Pushed by
     /// [`Self::query_to_plan`] (and by the DML planners for their target
     /// table), filled by [`Self::table_factor_to_plan`] while the FROM clause
@@ -171,6 +181,11 @@ impl<'a> Planner<'a> {
             current_schema: None,
             search_path: Vec::new(),
             view_expansion_stack: Vec::new(),
+            initial_plan_join_ops: 0,
+            initial_plan_set_ops: 0,
+            plan_join_ops: Cell::new(0),
+            plan_set_ops: Cell::new(0),
+            statement_nesting: Cell::new(0),
             scopes: RefCell::new(super::scope::ScopeStack::default()),
             written_select_list_of_last_factor: Cell::new(false),
             ignore_temp_tables: false,
@@ -189,6 +204,11 @@ impl<'a> Planner<'a> {
             current_schema: None,
             search_path: Vec::new(),
             view_expansion_stack: Vec::new(),
+            initial_plan_join_ops: 0,
+            initial_plan_set_ops: 0,
+            plan_join_ops: Cell::new(0),
+            plan_set_ops: Cell::new(0),
+            statement_nesting: Cell::new(0),
             scopes: RefCell::new(super::scope::ScopeStack::default()),
             written_select_list_of_last_factor: Cell::new(false),
             ignore_temp_tables: false,
@@ -241,6 +261,38 @@ impl<'a> Planner<'a> {
     fn with_view_expansion_stack(mut self, stack: Vec<String>) -> Self {
         self.view_expansion_stack = stack;
         self
+    }
+
+    fn with_plan_budgets(mut self, join_ops: usize, set_ops: usize) -> Self {
+        self.initial_plan_join_ops = join_ops;
+        self.initial_plan_set_ops = set_ops;
+        self.plan_join_ops.set(join_ops);
+        self.plan_set_ops.set(set_ops);
+        self
+    }
+
+    fn record_plan_joins(&self, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let next = self.plan_join_ops.get().saturating_add(count);
+        if next > MAX_PLAN_JOIN_DEPTH || next.saturating_add(self.plan_set_ops.get()) > MAX_PLAN_COMBINED_OPS {
+            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+        }
+        self.plan_join_ops.set(next);
+        Ok(())
+    }
+
+    fn record_plan_set_ops(&self, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let next = self.plan_set_ops.get().saturating_add(count);
+        if next > MAX_PLAN_SET_OP_DEPTH || self.plan_join_ops.get().saturating_add(next) > MAX_PLAN_COMBINED_OPS {
+            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+        }
+        self.plan_set_ops.set(next);
+        Ok(())
     }
 
     /// Check if a name is a CTE in scope
@@ -1786,6 +1838,11 @@ impl<'a> Planner<'a> {
                     }
                 }
             }
+            if crate::sql::params::sql_dialect_name() == "mysql" && !self.search_path.iter().any(|s| s == "public") {
+                if let Some(first_schema) = self.search_path.first() {
+                    return format!("{first_schema}.{base}");
+                }
+            }
             return base;
         }
         // Legacy single-schema two-probe (unchanged): used when only
@@ -2088,6 +2145,23 @@ impl<'a> Planner<'a> {
             super::ast_safety::drop_statement_iterative(statement);
             return Err(err);
         }
+        struct StatementNestingGuard<'a>(&'a Cell<usize>);
+        impl Drop for StatementNestingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get().saturating_sub(1));
+            }
+        }
+        let nesting = self.statement_nesting.get();
+        if nesting == 0 {
+            self.plan_join_ops.set(self.initial_plan_join_ops);
+            self.plan_set_ops.set(self.initial_plan_set_ops);
+        }
+        self.statement_nesting.set(nesting.saturating_add(1));
+        let _nesting_guard = StatementNestingGuard(&self.statement_nesting);
+        self.statement_to_plan_unchecked_inner(statement)
+    }
+
+    fn statement_to_plan_unchecked_inner(&self, statement: Statement) -> Result<LogicalPlan> {
         match statement {
             Statement::Query(query) => self.top_level_query_to_plan(*query),
             Statement::Insert(mut insert) => {
@@ -3750,6 +3824,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Convert a Query to a logical plan
+    #[inline(never)]
     pub(crate) fn query_to_plan(&self, mut query: Query) -> Result<LogicalPlan> {
         crate::stack_guard::check()?;
         super::clause_checks::query(&query)?;
@@ -4215,6 +4290,7 @@ impl<'a> Planner<'a> {
         })
     }
 
+    #[inline(never)]
     /// Convert a SetExpr to a logical plan iteratively, balancing contiguous
     /// runs of `UNION` with identical `all` flags and enforcing a depth cap
     /// on unbalanced chains (`INTERSECT`/`EXCEPT`/alternating `UNION`).
@@ -4321,6 +4397,12 @@ impl<'a> Planner<'a> {
                                     other => leaves.push(other),
                                 }
                             }
+                            let set_op_count = leaves.len().saturating_sub(1);
+                            if let Err(err) = self.record_plan_set_ops(set_op_count) {
+                                drain_set_exprs_iterative(leaves);
+                                drain_tasks(None, stack);
+                                return Err(err);
+                            }
                             stack.push(SetExprTask::BuildBalancedUnion {
                                 count: leaves.len(),
                                 all: target_all,
@@ -4338,6 +4420,11 @@ impl<'a> Planner<'a> {
                             left,
                             right,
                         } => {
+                            if let Err(err) = self.record_plan_set_ops(1) {
+                                drain_set_exprs_iterative(vec![*right, *left]);
+                                drain_tasks(None, stack);
+                                return Err(err);
+                            }
                             let all = matches!(set_quantifier, SetQuantifier::All | SetQuantifier::AllByName);
                             stack.push(SetExprTask::BuildSetOp { op, all });
                             stack.push(SetExprTask::Visit {
@@ -4403,6 +4490,7 @@ impl<'a> Planner<'a> {
     /// union operators. Columns are named `column1`, `column2`, … (PostgreSQL's
     /// convention for a bare VALUES); a CTE column-alias list renames them
     /// downstream via the normal CTE aliasing path.
+    #[inline(never)]
     fn values_to_plan(&self, values: &sqlparser::ast::Values) -> Result<LogicalPlan> {
         let first = values
             .rows
@@ -4433,6 +4521,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Convert a SELECT to a logical plan
+    #[inline(never)]
     fn select_to_plan(&self, select: Select) -> Result<LogicalPlan> {
         // Each relation of FROM is a level of the plan, below the one after it.
         let relations = select
@@ -4445,6 +4534,14 @@ impl<'a> Planner<'a> {
         super::clause_checks::select(&select)?;
         // GH#29: each side of a set operation resolves against its own FROM.
         self.reset_top_scope();
+        let from_and_joins: usize = select
+            .from
+            .len()
+            .saturating_add(select.from.iter().map(|t| t.joins.len()).sum());
+        if from_and_joins > MAX_PLAN_JOIN_DEPTH {
+            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+        }
+        self.record_plan_joins(select.from.len().saturating_sub(1))?;
         // Start with FROM clause
         let mut plan = if select.from.is_empty() {
             // SELECT without FROM (like SELECT 1+1)
@@ -4714,7 +4811,12 @@ impl<'a> Planner<'a> {
     }
 
     /// Convert TableWithJoins to a plan
+    #[inline(never)]
     fn table_with_joins_to_plan(&self, table_with_joins: &TableWithJoins) -> Result<LogicalPlan> {
+        if table_with_joins.joins.len() > MAX_PLAN_JOIN_DEPTH {
+            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+        }
+        self.record_plan_joins(table_with_joins.joins.len())?;
         // Start with the main table
         let mut plan = self.table_factor_to_plan(&table_with_joins.relation)?;
 
@@ -5350,6 +5452,7 @@ impl<'a> Planner<'a> {
         ) || crate::sql::branch_diff_functions::is_branch_diff_function(&lower)
             || crate::sql::hybrid_search_fn::is_hybrid_search_function(&lower)
             || crate::sql::graph_functions::is_graph_table_function(&lower)
+            || crate::sql::index_recommender::is_recommender_table_function(&lower)
             || super::procedural::srf::is_show_routine_table_function(&lower)
             || super::procedural::srf::lookup_user_function(&lower).is_some_and(|(_, meta)| {
                 meta.return_shape.is_set_returning()
@@ -5412,44 +5515,47 @@ impl<'a> Planner<'a> {
     }
 
     fn collect_plan_qualifiers_for_lateral(plan: &LogicalPlan, quals: &mut std::collections::HashSet<String>) {
-        match plan {
-            LogicalPlan::Scan { table_name, alias, .. } | LogicalPlan::FilteredScan { table_name, alias, .. } => {
-                quals.insert(table_name.to_ascii_lowercase());
-                if let Some((_, bare)) = table_name.rsplit_once('.') {
-                    quals.insert(bare.to_ascii_lowercase());
+        let mut stack = vec![plan];
+        while let Some(node) = stack.pop() {
+            match node {
+                LogicalPlan::Scan { table_name, alias, .. } | LogicalPlan::FilteredScan { table_name, alias, .. } => {
+                    quals.insert(table_name.to_ascii_lowercase());
+                    if let Some((_, bare)) = table_name.rsplit_once('.') {
+                        quals.insert(bare.to_ascii_lowercase());
+                    }
+                    if let Some(a) = alias {
+                        quals.insert(a.to_ascii_lowercase());
+                    }
                 }
-                if let Some(a) = alias {
-                    quals.insert(a.to_ascii_lowercase());
+                LogicalPlan::TableFunction {
+                    function_name, alias, ..
+                } => {
+                    quals.insert(function_name.to_ascii_lowercase());
+                    if let Some(a) = alias {
+                        quals.insert(a.to_ascii_lowercase());
+                    }
                 }
-            }
-            LogicalPlan::TableFunction {
-                function_name, alias, ..
-            } => {
-                quals.insert(function_name.to_ascii_lowercase());
-                if let Some(a) = alias {
-                    quals.insert(a.to_ascii_lowercase());
+                LogicalPlan::Project {
+                    input, source_alias, ..
+                } => {
+                    if let Some(a) = source_alias {
+                        quals.insert(a.to_ascii_lowercase());
+                    }
+                    stack.push(input);
                 }
-            }
-            LogicalPlan::Project {
-                input, source_alias, ..
-            } => {
-                if let Some(a) = source_alias {
-                    quals.insert(a.to_ascii_lowercase());
+                LogicalPlan::Filter { input, .. }
+                | LogicalPlan::Aggregate { input, .. }
+                | LogicalPlan::Sort { input, .. }
+                | LogicalPlan::Limit { input, .. }
+                | LogicalPlan::LockRows { input, .. } => {
+                    stack.push(input);
                 }
-                Self::collect_plan_qualifiers_for_lateral(input, quals);
+                LogicalPlan::Join { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                _ => {}
             }
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. } => {
-                Self::collect_plan_qualifiers_for_lateral(input, quals);
-            }
-            LogicalPlan::Join { left, right, .. } => {
-                Self::collect_plan_qualifiers_for_lateral(left, quals);
-                Self::collect_plan_qualifiers_for_lateral(right, quals);
-            }
-            _ => {}
         }
     }
 
@@ -5724,6 +5830,10 @@ impl<'a> Planner<'a> {
                             )));
                         }
 
+                        if self.view_expansion_stack.len() >= MAX_VIEW_EXPANSION_DEPTH {
+                            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                        }
+
                         // This is a regular view - expand it by parsing and planning its query
                         let view_metadata = view_catalog.get_view(&view_key)?;
 
@@ -5746,11 +5856,14 @@ impl<'a> Planner<'a> {
                         let view_planner = Planner::with_catalog(catalog)
                             .with_current_schema(view_metadata.creator_schema.clone())
                             .with_search_path(view_metadata.creator_search_path.clone())
-                            .with_view_expansion_stack(next_stack);
+                            .with_view_expansion_stack(next_stack)
+                            .with_plan_budgets(self.plan_join_ops.get(), self.plan_set_ops.get());
                         // GH#29 (c12, M1/M3): read the view BODY's select-list
                         // shape before the statement is consumed.
                         let view_writes_out_its_select_list = Self::statement_writes_out_its_select_list(&stmt);
                         let view_plan = view_planner.statement_to_plan(stmt)?;
+                        self.plan_join_ops.set(view_planner.plan_join_ops.get());
+                        self.plan_set_ops.set(view_planner.plan_set_ops.get());
                         crate::privileges::views::mark_expansion(&view_key, &view_plan);
                         // 5.0: a view declared `security_invoker = false` reads
                         // its tables with its owner's rights.
@@ -6264,6 +6377,16 @@ impl<'a> Planner<'a> {
     }
 
     fn extract_expr_alias(&self, expr: &Expr, index: usize) -> String {
+        Self::extract_expr_alias_depth(expr, index, 0)
+    }
+
+    fn extract_expr_alias_depth(mut expr: &Expr, index: usize, depth: usize) -> String {
+        while let Expr::Nested(inner) = expr {
+            expr = inner.as_ref();
+        }
+        if depth >= 32 {
+            return format!("col_{index}");
+        }
         match expr {
             // Simple column reference: use column name
             Expr::Identifier(ident) => ident.value.clone(),
@@ -6272,28 +6395,12 @@ impl<'a> Planner<'a> {
                 .last()
                 .map(|i| i.value.clone())
                 .unwrap_or_else(|| format!("col_{}", index)),
-            // Function calls, aggregate or scalar: PostgreSQL names an
-            // unaliased function output column after the FUNCTION ALONE —
-            // `count`, `sum`, `avg`, `upper`, `now` — never after the argument
-            // text.
-            //
-            // v4.29.0 moved the AGGREGATE half of this arm onto that rule, but
-            // left an early return that still spelled the *bare-identifier
-            // argument* case as `func(arg)`. The result was a rule that
-            // depended on how the argument happened to be written:
-            // `count(*)` → `count` and `sum(t.amount)` → `sum` (both fall
-            // through), yet `sum(amount)` → `sum(amount)` and
-            // `upper("email")` → `upper(email)`. That inconsistency was only
-            // cosmetic while this function named SELECT projections; it becomes
-            // a wire contract now that `convert_returning` derives
-            // RowDescription names from the same function, so the whole arm is
-            // unified on PostgreSQL's rule instead of being forked per call
-            // site. SELECT and RETURNING stay in parity by construction.
+            // Function calls, aggregate or scalar
             Expr::Function(func) => func.name.to_string().to_lowercase(),
             // Binary expressions: left op right
             Expr::BinaryOp { left, op, right } => {
-                let left_name = self.extract_expr_alias(left, 0);
-                let right_name = self.extract_expr_alias(right, 0);
+                let left_name = Self::extract_expr_alias_depth(left, 0, depth + 1);
+                let right_name = Self::extract_expr_alias_depth(right, 0, depth + 1);
                 format!("{} {} {}", left_name, op, right_name)
             }
             // Cast: preserve column/function names (FigureColnameInternal), else PG cast typname
@@ -6301,7 +6408,7 @@ impl<'a> Planner<'a> {
                 expr: inner, data_type, ..
             } => {
                 if Self::cast_preserves_inner_name(inner) {
-                    self.extract_expr_alias(inner, index)
+                    Self::extract_expr_alias_depth(inner, index, depth + 1)
                 } else {
                     Self::pg_cast_column_name(data_type)
                 }
@@ -6309,11 +6416,9 @@ impl<'a> Planner<'a> {
             Expr::TypedString { data_type, .. } => Self::pg_cast_column_name(data_type),
             // Unary expressions
             Expr::UnaryOp { expr: inner, op } => {
-                let inner_name = self.extract_expr_alias(inner, index);
+                let inner_name = Self::extract_expr_alias_depth(inner, index, depth + 1);
                 format!("{}{}", op, inner_name)
             }
-            // Nested expressions in parentheses
-            Expr::Nested(inner) => self.extract_expr_alias(inner, index),
             // Literal values: use the value representation
             Expr::Value(val) => match val {
                 sqlparser::ast::Value::Number(n, _) => n.clone(),
@@ -7723,8 +7828,29 @@ impl<'a> Planner<'a> {
         self.quantified_marker_expr(op_symbol, all, left_expr, pattern, literal_list)
     }
 
-    pub(crate) fn expr_to_logical(&self, expr: &Expr) -> Result<LogicalExpr> {
+    pub(crate) fn expr_to_logical(&self, mut expr: &Expr) -> Result<LogicalExpr> {
         crate::stack_guard::check()?;
+        while let Expr::Nested(inner) = expr {
+            expr = inner.as_ref();
+        }
+        thread_local! {
+            static PLAN_EXPR_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        struct PlanExprDepthGuard;
+        impl Drop for PlanExprDepthGuard {
+            fn drop(&mut self) {
+                PLAN_EXPR_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+        let depth = PLAN_EXPR_DEPTH.with(|d| {
+            let next = d.get().saturating_add(1);
+            d.set(next);
+            next
+        });
+        let _guard = PlanExprDepthGuard;
+        if depth > super::parser::MAX_EXPR_DEPTH + 16 {
+            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+        }
         match expr {
             // HDB-009: `SELECT current_role` is PostgreSQL's own spelling and
             // the only one the auth guide shows, but it is the ONE identity
@@ -7891,6 +8017,12 @@ impl<'a> Planner<'a> {
                             self.expr_to_logical(left)?,
                             self.expr_to_logical(right)?,
                         ],
+                    });
+                }
+                if matches!(op, SqlBinaryOp::Divide) && crate::sql::params::sql_dialect_name() == "mysql" {
+                    return Ok(LogicalExpr::ScalarFunction {
+                        fun: "__mysql_div".to_string(),
+                        args: vec![self.expr_to_logical(left)?, self.expr_to_logical(right)?],
                     });
                 }
                 let logical_op = self.sql_binary_op_to_logical(op)?;
@@ -11059,6 +11191,10 @@ impl<'a> Planner<'a> {
             },
             None => Vec::new(),
         };
+        if let Some(from) = from {
+            let mut from_plan = self.table_with_joins_to_plan(from)?;
+            crate::sql::logical_plan::iterative_drop_logical_plan(&mut from_plan);
+        }
 
         // Convert assignments to (column_name, value_expr) pairs
         let assignments: Result<Vec<_>> = assignments
@@ -11692,6 +11828,13 @@ impl<'a> Planner<'a> {
         // scope for the WHERE clause and its correlated subqueries.
         let _scope = self.push_scope();
         self.record_dml_target(&table.relation, &table_name);
+        if let Some(using_list) = using {
+            self.record_plan_joins(using_list.len().saturating_sub(1))?;
+            for item in using_list {
+                let mut using_plan = self.table_with_joins_to_plan(item)?;
+                crate::sql::logical_plan::iterative_drop_logical_plan(&mut using_plan);
+            }
+        }
 
         // Convert WHERE clause if present
         let selection = if let Some(expr) = selection {

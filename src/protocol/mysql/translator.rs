@@ -31,11 +31,16 @@ fn init_regex(pattern: &str) -> Regex {
 /// masked with an opaque placeholder before the regex passes run and restored
 /// verbatim afterwards (see `mask_protected_regions`).
 pub fn translate(sql: &str) -> String {
+    // Decode hex/binary literals (`X'...'`, `0x...`, `_binary'...'`) and any
+    // `\0`/`\Z` binary escapes if `translate` is called directly without
+    // passing through `decode_wire_sql_bytes` first (idempotent when already decoded).
+    let wire_decoded = decode_wire_sql_bytes(sql.as_bytes());
+
     // Backslash escapes MUST be processed first — before masking and backtick
     // translation — so we can distinguish backslash-escaped quotes inside string
     // literals from identifier delimiters.  Afterwards every literal is `'…'`
     // with `''` doubling and no backslash-escaped quote.
-    let normalized = translate_backslash_escapes(sql);
+    let normalized = translate_backslash_escapes(&wire_decoded);
 
     // Hide string literals, quoted identifiers and comments from the regex
     // passes; `regions` keeps their exact bytes for the final restore.
@@ -69,8 +74,373 @@ pub fn translate(sql: &str) -> String {
     result = translate_key_indexes(&result);
     result = translate_alter_table_keys(&result);
     result = translate_misc(&result);
+    result = translate_integer_div(&result, &regions);
+    result = separate_non_comment_double_dashes(&result);
 
     unmask_protected_regions(&result, &regions)
+}
+
+/// Byte length of a MySQL comment starting at `raw[i]`, if any (`/* ... */`,
+/// `# ...`, or `-- ` / `--<ctrl>` / `--<EOF>` when not preceded by `-`).
+pub(crate) fn comment_byte_len(raw: &[u8], i: usize) -> Option<usize> {
+    let rest = raw.get(i..)?;
+    if rest.starts_with(b"/*") {
+        let tail = rest.get(2..)?;
+        let end = tail
+            .windows(2)
+            .position(|w| w == b"*/")
+            .map_or(rest.len(), |pos| 2 + pos + 2);
+        return Some(end);
+    }
+    let prev = i.checked_sub(1).and_then(|p| raw.get(p).copied());
+    let is_hash = rest.first() == Some(&b'#')
+        && prev != Some(b'<')
+        && !matches!(rest.get(1), Some(b'>' | b'-'));
+    let is_dash = rest.starts_with(b"--")
+        && prev != Some(b'-')
+        && rest
+            .get(2)
+            .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control());
+    if is_hash || is_dash {
+        let end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+        return Some(end);
+    }
+    None
+}
+
+/// Pre-UTF-8 byte-level SQL scanner for `COM_QUERY` and `COM_STMT_PREPARE`.
+///
+/// Preserves arbitrary raw binary bytes inside `'...'`, `_binary'...'`,
+/// `X'...'` / `x'...'`, `0x<hex>`, and `\0` / `\Z` backslash escapes by
+/// rewriting binary/non-UTF-8/NUL literals to `decode('<hex>', 'hex')`, while
+/// keeping valid UTF-8 SQL literals and identifiers byte-identical.
+pub(crate) fn decode_wire_sql_bytes(raw: &[u8]) -> String {
+    fn is_ident_boundary(b: Option<u8>) -> bool {
+        b.is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'\'' | b'"' | b'`')))
+    }
+
+    fn scan_single_quoted(raw: &[u8], start: usize) -> (usize, Vec<u8>, bool, bool) {
+        let mut i = start + 1;
+        let mut out = Vec::new();
+        let mut has_ctrl_escape = false;
+        while let Some(&b) = raw.get(i) {
+            if b == b'\\' {
+                match raw.get(i + 1).copied() {
+                    Some(b'"') => {
+                        out.push(b'"');
+                        i += 2;
+                    }
+                    Some(b'\\') => {
+                        out.push(b'\\');
+                        i += 2;
+                    }
+                    Some(b'n') => {
+                        out.push(b'\n');
+                        i += 2;
+                    }
+                    Some(b'r') => {
+                        out.push(b'\r');
+                        i += 2;
+                    }
+                    Some(b't') => {
+                        out.push(b'\t');
+                        i += 2;
+                    }
+                    Some(b'0') => {
+                        out.push(0x00);
+                        has_ctrl_escape = true;
+                        i += 2;
+                    }
+                    Some(b'b') => {
+                        out.push(0x08);
+                        has_ctrl_escape = true;
+                        i += 2;
+                    }
+                    Some(b'Z') => {
+                        out.push(0x1A);
+                        has_ctrl_escape = true;
+                        i += 2;
+                    }
+                    Some(b'\'') => {
+                        out.push(b'\'');
+                        i += 2;
+                    }
+                    _ => {
+                        out.push(b'\\');
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if b == b'\'' {
+                if raw.get(i + 1) == Some(&b'\'') {
+                    out.push(b'\'');
+                    i += 2;
+                    continue;
+                }
+                return (i + 1, out, true, has_ctrl_escape);
+            }
+            out.push(b);
+            i += 1;
+        }
+        (raw.len(), out, false, has_ctrl_escape)
+    }
+
+    fn scan_quoted_ident(raw: &[u8], start: usize, quote: u8) -> usize {
+        let mut i = start + 1;
+        while let Some(&b) = raw.get(i) {
+            if b == quote {
+                if raw.get(i + 1) == Some(&quote) {
+                    i += 2;
+                    continue;
+                }
+                return i + 1;
+            }
+            i += 1;
+        }
+        raw.len()
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while let Some(&b) = raw.get(i) {
+        if let Some(clen) = comment_byte_len(raw, i) {
+            let slice = raw.get(i..i + clen).unwrap_or(&[]);
+            out.push_str(&String::from_utf8_lossy(slice));
+            i += clen;
+            continue;
+        }
+        if b == b'`' {
+            let end = scan_quoted_ident(raw, i, b'`');
+            let slice = raw.get(i..end).unwrap_or(&[]);
+            out.push_str(&String::from_utf8_lossy(slice));
+            i = end;
+            continue;
+        }
+        if b == b'"' {
+            // Scan double-quoted region respecting backslash escapes when in
+            // MySQL string context or doubled quotes otherwise.
+            let in_str_ctx = looks_like_mysql_string_context(&out);
+            if in_str_ctx {
+                let mut j = i + 1;
+                let mut unescaped = Vec::new();
+                let mut closed = false;
+                let mut has_ctrl_escape = false;
+                while let Some(&ch) = raw.get(j) {
+                    if ch == b'\\' {
+                        match raw.get(j + 1).copied() {
+                            Some(b'"') => {
+                                unescaped.push(b'"');
+                                j += 2;
+                            }
+                            Some(b'\\') => {
+                                unescaped.push(b'\\');
+                                j += 2;
+                            }
+                            Some(b'n') => {
+                                unescaped.push(b'\n');
+                                j += 2;
+                            }
+                            Some(b'r') => {
+                                unescaped.push(b'\r');
+                                j += 2;
+                            }
+                            Some(b't') => {
+                                unescaped.push(b'\t');
+                                j += 2;
+                            }
+                            Some(b'0') => {
+                                unescaped.push(0x00);
+                                has_ctrl_escape = true;
+                                j += 2;
+                            }
+                            Some(b'b') => {
+                                unescaped.push(0x08);
+                                has_ctrl_escape = true;
+                                j += 2;
+                            }
+                            Some(b'Z') => {
+                                unescaped.push(0x1A);
+                                has_ctrl_escape = true;
+                                j += 2;
+                            }
+                            Some(b'\'') => {
+                                unescaped.push(b'\'');
+                                j += 2;
+                            }
+                            _ => {
+                                unescaped.push(b'\\');
+                                j += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    if ch == b'"' {
+                        if raw.get(j + 1) == Some(&b'"') {
+                            unescaped.push(b'"');
+                            j += 2;
+                            continue;
+                        }
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                    unescaped.push(ch);
+                    j += 1;
+                }
+                let raw_slice = raw.get(i..j).unwrap_or(&[]);
+                if closed
+                    && (has_ctrl_escape
+                        || unescaped.contains(&0x00)
+                        || std::str::from_utf8(&unescaped).is_err()
+                        || std::str::from_utf8(raw_slice).is_err())
+                {
+                    out.push_str("decode('");
+                    out.push_str(&hex::encode(&unescaped));
+                    out.push_str("', 'hex')");
+                } else {
+                    out.push_str(&String::from_utf8_lossy(raw_slice));
+                }
+                i = j;
+            } else {
+                let end = scan_quoted_ident(raw, i, b'"');
+                let slice = raw.get(i..end).unwrap_or(&[]);
+                out.push_str(&String::from_utf8_lossy(slice));
+                i = end;
+            }
+            continue;
+        }
+        // `_binary'...'` or `_binary X'...'`
+        if b == b'_'
+            && is_ident_boundary(i.checked_sub(1).and_then(|p| raw.get(p).copied()))
+            && raw
+                .get(i..i + 7)
+                .is_some_and(|w| w.eq_ignore_ascii_case(b"_binary"))
+            && raw
+                .get(i + 7)
+                .is_some_and(|next| next.is_ascii_whitespace() || *next == b'\'' || *next == b'x' || *next == b'X')
+        {
+            let mut k = i + 7;
+            while raw.get(k).is_some_and(u8::is_ascii_whitespace) {
+                k += 1;
+            }
+            if raw.get(k) == Some(&b'\'') {
+                let (end, bytes, closed, _) = scan_single_quoted(raw, k);
+                if closed {
+                    out.push_str("decode('");
+                    out.push_str(&hex::encode(&bytes));
+                    out.push_str("', 'hex')");
+                    i = end;
+                    continue;
+                }
+            } else if matches!(raw.get(k), Some(b'x' | b'X')) && raw.get(k + 1) == Some(&b'\'') {
+                let mut h_end = k + 2;
+                while raw.get(h_end).is_some_and(u8::is_ascii_hexdigit) {
+                    h_end += 1;
+                }
+                if raw.get(h_end) == Some(&b'\'') && (h_end - (k + 2)) % 2 == 0 {
+                    let hex_slice = raw.get(k + 2..h_end).unwrap_or(&[]);
+                    out.push_str("decode('");
+                    out.push_str(&String::from_utf8_lossy(hex_slice).to_ascii_lowercase());
+                    out.push_str("', 'hex')");
+                    i = h_end + 1;
+                    continue;
+                }
+            }
+        }
+        // `X'...'` or `x'...'`
+        if matches!(b, b'x' | b'X')
+            && raw.get(i + 1) == Some(&b'\'')
+            && is_ident_boundary(i.checked_sub(1).and_then(|p| raw.get(p).copied()))
+        {
+            let mut h_end = i + 2;
+            while raw.get(h_end).is_some_and(u8::is_ascii_hexdigit) {
+                h_end += 1;
+            }
+            if raw.get(h_end) == Some(&b'\'') && (h_end - (i + 2)) % 2 == 0 {
+                let hex_slice = raw.get(i + 2..h_end).unwrap_or(&[]);
+                out.push_str("decode('");
+                out.push_str(&String::from_utf8_lossy(hex_slice).to_ascii_lowercase());
+                out.push_str("', 'hex')");
+                i = h_end + 1;
+                continue;
+            }
+        }
+        // `0x<hex>`
+        if b == b'0'
+            && matches!(raw.get(i + 1), Some(b'x' | b'X'))
+            && i.checked_sub(1)
+                .and_then(|p| raw.get(p).copied())
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'.')))
+        {
+            let mut h_end = i + 2;
+            while raw.get(h_end).is_some_and(u8::is_ascii_hexdigit) {
+                h_end += 1;
+            }
+            if h_end > i + 2
+                && raw
+                    .get(h_end)
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+            {
+                let hex_slice = raw.get(i + 2..h_end).unwrap_or(&[]);
+                let hex_str = String::from_utf8_lossy(hex_slice).to_ascii_lowercase();
+                out.push_str("decode('");
+                if hex_str.len() % 2 != 0 {
+                    out.push('0');
+                }
+                out.push_str(&hex_str);
+                out.push_str("', 'hex')");
+                i = h_end;
+                continue;
+            }
+        }
+        // Single-quoted literal `'...'`
+        if b == b'\'' {
+            let (end, unescaped, closed, has_ctrl_escape) = scan_single_quoted(raw, i);
+            let raw_slice = raw.get(i..end).unwrap_or(&[]);
+            if closed
+                && (has_ctrl_escape
+                    || unescaped.contains(&0x00)
+                    || std::str::from_utf8(&unescaped).is_err()
+                    || std::str::from_utf8(raw_slice).is_err())
+            {
+                out.push_str("decode('");
+                out.push_str(&hex::encode(&unescaped));
+                out.push_str("', 'hex')");
+            } else {
+                out.push_str(&String::from_utf8_lossy(raw_slice));
+            }
+            i = end;
+            continue;
+        }
+        if b.is_ascii() {
+            out.push(char::from(b));
+            i += 1;
+        } else {
+            // Decode next valid UTF-8 sequence or emit replacement for stray non-ASCII outside quotes.
+            let tail = raw.get(i..).unwrap_or(&[]);
+            match std::str::from_utf8(tail) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(e) => {
+                    let valid_len = e.valid_up_to();
+                    if valid_len > 0 {
+                        if let Some(valid) = tail.get(..valid_len).and_then(|s| std::str::from_utf8(s).ok()) {
+                            out.push_str(valid);
+                        }
+                        i += valid_len;
+                    } else {
+                        let bad_len = e.error_len().unwrap_or(1);
+                        out.push('\u{FFFD}');
+                        i += bad_len;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -346,14 +716,14 @@ fn first_char(rest: &str) -> char {
 /// `translate_backslash_escapes` (which copies comments through untouched) and
 /// `mask_protected_regions` (which hides them from the regex passes), so the
 /// two can never disagree about where a comment starts or ends.
-fn comment_len(rest: &str, prev: Option<char>) -> Option<usize> {
+pub(crate) fn comment_len(rest: &str, prev: Option<char>) -> Option<usize> {
     if let Some(tail) = rest.strip_prefix("/*") {
         return Some(tail.find("*/").map_or(rest.len(), |end| 2 + end + 2));
     }
 
     let line_comment = match rest.strip_prefix('#') {
         Some(tail) => prev != Some('<') && !matches!(tail.chars().next(), Some('>' | '-')),
-        None => rest.strip_prefix("--").is_some_and(starts_dash_comment),
+        None => prev != Some('-') && rest.strip_prefix("--").is_some_and(starts_dash_comment),
     };
 
     line_comment.then(|| rest.find('\n').unwrap_or(rest.len()))
@@ -593,12 +963,6 @@ fn mask_protected_regions(sql: &str) -> (String, Vec<String>) {
             let close = if closed { Some(ch) } else { None };
             push_masked_region(&mut out, &mut regions, &mut interned, Some(ch), close, interior);
             len
-        } else if rest.starts_with("--") {
-            // Two minus signs that start no comment (`5--1`).  The parser the
-            // statement goes to reads every `--` as a comment, so the signs
-            // are written apart.
-            out.push_str("- ");
-            ch.len_utf8()
         } else if is_placeholder_char(ch) {
             // A stray placeholder code point from the client.
             let len = ch.len_utf8();
@@ -908,11 +1272,18 @@ fn translate_charset_engine(sql: &str) -> String {
 }
 
 /// `COLLATE <name>` is stripped from every statement (`ORDER BY x COLLATE
-/// utf8mb4_bin` is a query).
+/// utf8mb4_bin` is a query). Binary collations on `LIKE` (`LIKE ... COLLATE ..._bin`)
+/// are preserved as `LIKE BINARY ...` so `translate_misc` keeps case sensitivity.
 fn translate_collation(sql: &str) -> String {
+    static LIKE_BIN_COLLATE_RE: OnceLock<Regex> = OnceLock::new();
+    let like_bin_re = LIKE_BIN_COLLATE_RE.get_or_init(|| {
+        init_regex(r"(?i)\bLIKE\s+([^\s,;()]+)\s+COLLATE\s*=?\s*\w+_bin\b")
+    });
+    let s = like_bin_re.replace_all(sql, "LIKE BINARY $1");
+
     static COLLATE_RE: OnceLock<Regex> = OnceLock::new();
     let re = COLLATE_RE.get_or_init(|| init_regex(r"(?i)\s*COLLATE\s*=?\s*\w+"));
-    re.replace_all(sql, "").to_string()
+    re.replace_all(&s, "").to_string()
 }
 
 /// Is the first keyword of the masked statement `CREATE` or `ALTER`?
@@ -921,6 +1292,13 @@ fn is_ddl_statement(masked: &str) -> bool {
     let rest = masked.trim_start_matches(|c: char| c.is_whitespace() || is_placeholder_char(c));
     let word: String = rest.chars().take_while(char::is_ascii_alphabetic).collect();
     word.eq_ignore_ascii_case("CREATE") || word.eq_ignore_ascii_case("ALTER")
+}
+
+/// Is the first keyword of the masked statement `SHOW`?
+fn is_show_statement(masked: &str) -> bool {
+    let rest = masked.trim_start_matches(|c: char| c.is_whitespace() || is_placeholder_char(c));
+    let word: String = rest.chars().take_while(char::is_ascii_alphabetic).collect();
+    word.eq_ignore_ascii_case("SHOW")
 }
 
 /// Map MySQL `CAST` targets the engine has no type for: `AS SIGNED|UNSIGNED
@@ -1020,11 +1398,61 @@ fn translate_values_refs(clause: &str) -> String {
 
 fn translate_replace_into(sql: &str) -> String {
     // Anchored at the statement head: `REPLACE(a, b, c)` and the word inside
-    // an expression are not the statement.
-    static REPLACE_RE: OnceLock<Regex> = OnceLock::new();
-    let re = REPLACE_RE
-        .get_or_init(|| init_regex(r"(?i)^([\s\x{E000}-\x{E01F}]*)REPLACE\s+(?:(?:LOW_PRIORITY|DELAYED)\s+)?INTO\b"));
-    re.replace(sql, "${1}INSERT OR REPLACE INTO").to_string()
+    // an expression are not the statement. Supports optional `LOW_PRIORITY`/`DELAYED`,
+    // optional `INTO`, and `SET col = expr, ...` assignment form.
+    static REPLACE_HEAD_RE: OnceLock<Regex> = OnceLock::new();
+    let re = REPLACE_HEAD_RE.get_or_init(|| {
+        init_regex(
+            r"(?is)^([\s\x{E000}-\x{E01F}]*)REPLACE\s+(?:(?:LOW_PRIORITY|DELAYED)\s+)?(?:INTO\s+)?((?:(?:\i+)\s*\.\s*)?\i+)\s*(.*)$",
+        )
+    });
+    let Some(caps) = re.captures(sql) else {
+        return sql.to_string();
+    };
+    let prefix = caps.get(1).map_or("", |m| m.as_str());
+    let table = caps.get(2).map_or("", |m| m.as_str());
+    let rest = caps.get(3).map_or("", |m| m.as_str());
+    if table.eq_ignore_ascii_case("INTO") || rest.trim_start().starts_with(',') {
+        return sql.to_string();
+    }
+
+    static SET_BODY_RE: OnceLock<Regex> = OnceLock::new();
+    let set_re = SET_BODY_RE.get_or_init(|| init_regex(r"(?is)^SET\s+(.+)$"));
+    if let Some(set_caps) = set_re.captures(rest.trim_start()) {
+        let body = set_caps.get(1).map_or("", |m| m.as_str()).trim().trim_end_matches(';').trim();
+        let mut cols = Vec::new();
+        let mut vals = Vec::new();
+        let mut ok = true;
+        for part in split_top_level_commas(body) {
+            let part = part.trim();
+            if let Some((col, expr)) = part.split_once('=') {
+                let col = col.trim();
+                let expr = expr.trim();
+                if col.is_empty() || expr.is_empty() {
+                    ok = false;
+                    break;
+                }
+                cols.push(col);
+                vals.push(expr);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && !cols.is_empty() {
+            return format!(
+                "{prefix}INSERT OR REPLACE INTO {table} ({}) VALUES ({})",
+                cols.join(", "),
+                vals.join(", ")
+            );
+        }
+    }
+
+    if rest.is_empty() {
+        format!("{prefix}INSERT OR REPLACE INTO {table}")
+    } else {
+        format!("{prefix}INSERT OR REPLACE INTO {table} {rest}")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1272,25 +1700,158 @@ fn strip_prefix_lengths(col_list: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 12. ALTER TABLE ADD KEY/INDEX → strip (HeliosDB uses ART indexes)
+// 12. ALTER TABLE ADD KEY/INDEX / UNIQUE / PRIMARY KEY clause-level translation
 // ---------------------------------------------------------------------------
 
-/// Strip MySQL `ALTER TABLE t ADD KEY name (col(191))` and `ADD INDEX` statements.
-/// WordPress `dbDelta()` sends these during schema checks.
+/// Clean MySQL key parts inside `(...)`: strip prefix lengths `col(191)` and
+/// sort direction suffixes `ASC` / `DESC`.
+fn clean_mysql_key_parts(col_list: &str) -> String {
+    static DIR_RE: OnceLock<Regex> = OnceLock::new();
+    let dir_re = DIR_RE.get_or_init(|| init_regex(r"(?i)\s+(?:ASC|DESC)\s*$"));
+    split_top_level_commas(col_list)
+        .into_iter()
+        .map(|part| {
+            let no_dir = dir_re.replace(part.trim(), "");
+            let no_prefix = strip_prefix_lengths(no_dir.trim());
+            no_prefix.trim().to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Clause-level translation of MySQL `ALTER TABLE` key/index operations:
+/// - Preserves sibling clauses (`ADD COLUMN`, `DROP COLUMN`, `ADD CONSTRAINT`, etc.).
+/// - Rewrites `ADD PRIMARY KEY (cols)` stripping prefix lengths/`ASC`/`DESC`/`USING`.
+/// - Rewrites `ADD UNIQUE [KEY|INDEX] [name] (cols)` -> `ADD CONSTRAINT name UNIQUE (clean)`
+///   or `ADD UNIQUE (clean)` (or `CREATE UNIQUE INDEX IF NOT EXISTS` when `IF NOT EXISTS`).
+/// - Rewrites `ADD [FULLTEXT|SPATIAL] KEY|INDEX [IF NOT EXISTS] [name] (cols)` into a
+///   trailing `CREATE INDEX ... [USING gin|gist]` statement.
 fn translate_alter_table_keys(sql: &str) -> String {
-    let upper = sql.trim().to_uppercase();
-    if !upper.starts_with("ALTER TABLE") {
+    static ALTER_HEAD_RE: OnceLock<Regex> = OnceLock::new();
+    let head_re = ALTER_HEAD_RE.get_or_init(|| {
+        init_regex(
+            r"(?is)^([\s\x{E000}-\x{E01F}]*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?((?:(?:\i+)\s*\.\s*)?\i+))\s+(.+)$",
+        )
+    });
+    let Some(caps) = head_re.captures(sql) else {
         return sql.to_string();
+    };
+    let alter_prefix = caps.get(1).map_or("", |m| m.as_str()).trim();
+    let table_ref = caps.get(2).map_or("", |m| m.as_str()).trim();
+    let ops_body = caps.get(3).map_or("", |m| m.as_str()).trim();
+
+    static ADD_PK_RE: OnceLock<Regex> = OnceLock::new();
+    let add_pk_re = ADD_PK_RE.get_or_init(|| {
+        init_regex(r"(?is)^ADD\s+(?:CONSTRAINT\s+(\i+)\s+)?PRIMARY\s+KEY\s*(?:USING\s+(?:BTREE|HASH)\s*)?\(")
+    });
+    static ADD_UNIQUE_RE: OnceLock<Regex> = OnceLock::new();
+    let add_unique_re = ADD_UNIQUE_RE.get_or_init(|| {
+        init_regex(r"(?is)^ADD\s+(?:CONSTRAINT\s+(\i+)\s+)?UNIQUE(?:\s+(?:KEY|INDEX))?(?:\s+(IF\s+NOT\s+EXISTS))?([^()]*)\(")
+    });
+    static ADD_INDEX_RE: OnceLock<Regex> = OnceLock::new();
+    let add_index_re = ADD_INDEX_RE.get_or_init(|| {
+        init_regex(r"(?is)^ADD\s+(?:(FULLTEXT|SPATIAL)(?:\s+(?:KEY|INDEX))?|(?:KEY|INDEX))(?:\s+(IF\s+NOT\s+EXISTS))?([^()]*)\(")
+    });
+
+    fn parse_idx_header_tail(tail: &str) -> Option<(Option<&str>, Option<String>)> {
+        let mut words = tail.split_whitespace();
+        let mut name: Option<&str> = None;
+        let mut method: Option<String> = None;
+        if let Some(first) = words.next() {
+            if first.eq_ignore_ascii_case("USING") {
+                method = Some(words.next()?.to_ascii_lowercase());
+            } else {
+                name = Some(first);
+                if let Some(next) = words.next() {
+                    if next.eq_ignore_ascii_case("USING") {
+                        method = Some(words.next()?.to_ascii_lowercase());
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        }
+        if words.next().is_some() {
+            return None;
+        }
+        Some((name, method))
     }
-    // Match: ALTER TABLE t ADD [UNIQUE] KEY|INDEX name (cols)
-    static ALTER_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    let re = ALTER_KEY_RE
-        .get_or_init(|| init_regex(r"(?i)\bADD\s+(?:UNIQUE\s+)?(?:KEY|INDEX)\s+\i+\s*\((?:[^()]*\([^)]*\))*[^)]*\)"));
-    if re.is_match(sql) {
-        // Convert to no-op (silently succeed)
-        return String::new();
+
+    let mut alter_clauses: Vec<String> = Vec::new();
+    let mut trailing_creates: Vec<String> = Vec::new();
+
+    for raw_op in split_top_level_commas(ops_body) {
+        let op = raw_op.trim();
+        if op.is_empty() {
+            continue;
+        }
+        if let Some(m) = add_pk_re.captures(op) {
+            if let Some(full) = m.get(0) {
+                if let Some((inner, _)) = extract_balanced_args(op.get(full.end()..).unwrap_or("")) {
+                    let clean_cols = clean_mysql_key_parts(inner);
+                    if let Some(cname) = m.get(1) {
+                        alter_clauses.push(format!("ADD CONSTRAINT {} PRIMARY KEY ({})", cname.as_str(), clean_cols));
+                    } else {
+                        alter_clauses.push(format!("ADD PRIMARY KEY ({})", clean_cols));
+                    }
+                    continue;
+                }
+            }
+        } else if let Some(m) = add_unique_re.captures(op) {
+            if let Some(full) = m.get(0) {
+                let tail = m.get(3).map_or("", |c| c.as_str());
+                if let Some((idx_name, _)) = parse_idx_header_tail(tail) {
+                    if let Some((inner, _)) = extract_balanced_args(op.get(full.end()..).unwrap_or("")) {
+                        let clean_cols = clean_mysql_key_parts(inner);
+                        let if_not_exists = m.get(2).is_some();
+                        let name = idx_name.or_else(|| m.get(1).map(|c| c.as_str()));
+                        if if_not_exists {
+                            let idx = name.map_or_else(String::new, |n| format!("{n} "));
+                            trailing_creates.push(format!(
+                                "CREATE UNIQUE INDEX IF NOT EXISTS {idx}ON {table_ref} ({clean_cols})"
+                            ));
+                        } else if let Some(n) = name {
+                            alter_clauses.push(format!("ADD CONSTRAINT {n} UNIQUE ({clean_cols})"));
+                        } else {
+                            alter_clauses.push(format!("ADD UNIQUE ({clean_cols})"));
+                        }
+                        continue;
+                    }
+                }
+            }
+        } else if let Some(m) = add_index_re.captures(op) {
+            if let Some(full) = m.get(0) {
+                let tail = m.get(3).map_or("", |c| c.as_str());
+                if let Some((idx_name, parsed_method)) = parse_idx_header_tail(tail) {
+                    if let Some((inner, _)) = extract_balanced_args(op.get(full.end()..).unwrap_or("")) {
+                        let clean_cols = clean_mysql_key_parts(inner);
+                        let kind = m.get(1).map(|c| c.as_str().to_ascii_uppercase());
+                        let if_not_exists = if m.get(2).is_some() { "IF NOT EXISTS " } else { "" };
+                        let idx_name_str = idx_name.map_or_else(String::new, |n| format!("{n} "));
+                        let using_clause = match kind.as_deref() {
+                            Some("FULLTEXT") => " USING gin".to_string(),
+                            Some("SPATIAL") => " USING gist".to_string(),
+                            _ => parsed_method
+                                .map(|meth| format!(" USING {meth}"))
+                                .unwrap_or_default(),
+                        };
+                        trailing_creates.push(format!(
+                            "CREATE INDEX {if_not_exists}{idx_name_str}ON {table_ref}{using_clause} ({clean_cols})"
+                        ));
+                        continue;
+                    }
+                }
+            }
+        }
+        alter_clauses.push(op.to_string());
     }
-    sql.to_string()
+
+    let mut out = Vec::new();
+    if !alter_clauses.is_empty() {
+        out.push(format!("{alter_prefix} {}", alter_clauses.join(", ")));
+    }
+    out.extend(trailing_creates);
+    out.join("; ")
 }
 
 // ---------------------------------------------------------------------------
@@ -1324,6 +1885,24 @@ fn translate_misc(sql: &str) -> String {
     let re = PRIORITY_RE.get_or_init(|| init_regex(r"(?i)\b(?:HIGH_PRIORITY|LOW_PRIORITY|DELAYED)\b"));
     s = re.replace_all(&s, "").to_string();
 
+    // MySQL LIKE is case-insensitive under default utf8mb4_general_ci /
+    // utf8mb4_unicode_520_ci collations unless marked BINARY. Must run BEFORE
+    // `BINARY_RE` strips `BINARY '`! Skip SHOW and DDL statements.
+    if !is_show_statement(&s) && !is_ddl_statement(&s) {
+        static LIKE_BINARY_RE: OnceLock<Regex> = OnceLock::new();
+        let like_bin_re = LIKE_BINARY_RE.get_or_init(|| init_regex(r"(?i)\bLIKE\s+BINARY\b"));
+        let has_like_bin = like_bin_re.is_match(&s);
+        if has_like_bin {
+            s = like_bin_re.replace_all(&s, "__HDB_LIKE_CS__").to_string();
+        }
+        static LIKE_RE: OnceLock<Regex> = OnceLock::new();
+        let like_re = LIKE_RE.get_or_init(|| init_regex(r"(?i)\bLIKE\b"));
+        s = like_re.replace_all(&s, "ILIKE").to_string();
+        if has_like_bin {
+            s = s.replace("__HDB_LIKE_CS__", "LIKE");
+        }
+    }
+
     // Strip BINARY keyword before string comparisons
     static BINARY_RE: OnceLock<Regex> = OnceLock::new();
     let re = BINARY_RE.get_or_init(|| init_regex(r"(?i)\bBINARY\s+(')"));
@@ -1348,6 +1927,514 @@ fn translate_misc(sql: &str) -> String {
     s = re.replace_all(&s, "").to_string();
 
     s
+}
+
+/// Rewrite remaining unquoted, non-comment `--` (e.g. `5--1`) into `- -` so
+/// the downstream PostgreSQL parser does not treat it as a line comment.
+fn separate_non_comment_double_dashes(masked: &str) -> String {
+    if !masked.contains("--") {
+        return masked.to_string();
+    }
+    let mut out = String::with_capacity(masked.len() + 8);
+    let mut i = 0usize;
+    while let Some(rest) = masked.get(i..) {
+        if rest.is_empty() {
+            break;
+        }
+        if rest.starts_with("--") {
+            let count = rest.bytes().take_while(|&b| b == b'-').count();
+            if count % 2 == 1 {
+                out.push('-');
+            } else {
+                out.push_str("- -");
+            }
+            i += count;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Rewrite MySQL infix integer division `a DIV b` into `__mysql_int_div(a, b)`
+/// on masked SQL. Leaves non-operator occurrences (`SELECT div`, `AS div`, `t.div`,
+/// `div(a, b)`) untouched.
+fn translate_integer_div(masked: &str, regions: &[String]) -> String {
+    if !masked.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"div")) {
+        return masked.to_string();
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum TokKind {
+        Word(String),
+        Number,
+        Quoted,
+        IdentPlaceholder,
+        Param,
+        Comment,
+        LParen,
+        RParen,
+        LBracket,
+        RBracket,
+        Comma,
+        Dot,
+        DoubleColon,
+        MulOp,
+        PlusMinus,
+        OtherOp,
+        Semi,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Tok {
+        start: usize,
+        end: usize,
+        kind: TokKind,
+    }
+
+    fn is_non_value_keyword(w: &str) -> bool {
+        matches!(
+            w.to_ascii_uppercase().as_str(),
+            "SELECT"
+                | "DISTINCT"
+                | "ALL"
+                | "FROM"
+                | "WHERE"
+                | "JOIN"
+                | "INNER"
+                | "LEFT"
+                | "RIGHT"
+                | "FULL"
+                | "CROSS"
+                | "ON"
+                | "USING"
+                | "AS"
+                | "AND"
+                | "OR"
+                | "XOR"
+                | "NOT"
+                | "IN"
+                | "IS"
+                | "LIKE"
+                | "ILIKE"
+                | "SIMILAR"
+                | "BETWEEN"
+                | "EXISTS"
+                | "DIV"
+                | "MOD"
+                | "CASE"
+                | "WHEN"
+                | "THEN"
+                | "ELSE"
+                | "SET"
+                | "INTO"
+                | "VALUES"
+                | "GROUP"
+                | "BY"
+                | "HAVING"
+                | "ORDER"
+                | "LIMIT"
+                | "OFFSET"
+                | "UNION"
+                | "INTERSECT"
+                | "EXCEPT"
+                | "RETURNING"
+                | "INTERVAL"
+                | "BINARY"
+                | "CAST"
+        )
+    }
+
+    fn is_value_end(tok: &Tok) -> bool {
+        match &tok.kind {
+            TokKind::Number
+            | TokKind::Quoted
+            | TokKind::IdentPlaceholder
+            | TokKind::Param
+            | TokKind::RParen
+            | TokKind::RBracket => true,
+            TokKind::Word(w) => !is_non_value_keyword(w),
+            _ => false,
+        }
+    }
+
+    fn tokenize_masked(s: &str, regions: &[String]) -> Vec<Tok> {
+        let mut toks = Vec::new();
+        let mut i = 0usize;
+        while let Some(rest) = s.get(i..) {
+            if rest.is_empty() {
+                break;
+            }
+            let ch = first_char(rest);
+            if ch.is_whitespace() {
+                i += ch.len_utf8();
+                continue;
+            }
+            if ch == PLACEHOLDER_OPEN {
+                let mut scan = ch.len_utf8();
+                let mut idx: u32 = 0;
+                let mut digits = 0usize;
+                let mut closed = false;
+                while let Some(sub) = rest.get(scan..) {
+                    if sub.is_empty() {
+                        break;
+                    }
+                    let next = first_char(sub);
+                    let cp = u32::from(next);
+                    if (PLACEHOLDER_DIGIT_BASE..PLACEHOLDER_DIGIT_END).contains(&cp) {
+                        idx = idx.saturating_mul(10).saturating_add(cp - PLACEHOLDER_DIGIT_BASE);
+                        digits += 1;
+                        scan += next.len_utf8();
+                    } else if next == PLACEHOLDER_CLOSE {
+                        scan += next.len_utf8();
+                        closed = digits > 0;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                let is_comment = closed
+                    && usize::try_from(idx)
+                        .ok()
+                        .and_then(|u| regions.get(u))
+                        .is_some_and(|r| r.starts_with("/*") || r.starts_with("--") || r.starts_with('#'));
+                toks.push(Tok {
+                    start: i,
+                    end: i + scan,
+                    kind: if is_comment {
+                        TokKind::Comment
+                    } else {
+                        TokKind::IdentPlaceholder
+                    },
+                });
+                i += scan;
+                continue;
+            }
+            if (ch == '\'' || ch == '"') && rest.get(1..).is_some_and(|t| t.starts_with(PLACEHOLDER_OPEN)) {
+                let (_, len, _) = scan_quoted_region(rest, ch, true);
+                toks.push(Tok {
+                    start: i,
+                    end: i + len,
+                    kind: TokKind::Quoted,
+                });
+                i += len;
+                continue;
+            }
+            if ch.is_ascii_digit() {
+                let mut len = 1usize;
+                let mut seen_dot = false;
+                while let Some(&b) = rest.as_bytes().get(len) {
+                    if b.is_ascii_digit() {
+                        len += 1;
+                    } else if b == b'.' && !seen_dot {
+                        seen_dot = true;
+                        len += 1;
+                    } else if matches!(b, b'e' | b'E') {
+                        len += 1;
+                        if matches!(rest.as_bytes().get(len), Some(b'+' | b'-')) {
+                            len += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                toks.push(Tok {
+                    start: i,
+                    end: i + len,
+                    kind: TokKind::Number,
+                });
+                i += len;
+                continue;
+            }
+            if ch == '$' && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+                let mut len = 2usize;
+                while rest.as_bytes().get(len).is_some_and(u8::is_ascii_digit) {
+                    len += 1;
+                }
+                toks.push(Tok {
+                    start: i,
+                    end: i + len,
+                    kind: TokKind::Param,
+                });
+                i += len;
+                continue;
+            }
+            if ch.is_alphabetic() || ch == '_' || ch == '$' {
+                let mut len = ch.len_utf8();
+                while let Some(sub) = rest.get(len..) {
+                    if sub.is_empty() {
+                        break;
+                    }
+                    let c = first_char(sub);
+                    if c.is_alphanumeric() || c == '_' || c == '$' {
+                        len += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let word = rest.get(..len).unwrap_or("").to_string();
+                toks.push(Tok {
+                    start: i,
+                    end: i + len,
+                    kind: TokKind::Word(word),
+                });
+                i += len;
+                continue;
+            }
+            let (kind, len) = match ch {
+                '(' => (TokKind::LParen, 1),
+                ')' => (TokKind::RParen, 1),
+                '[' => (TokKind::LBracket, 1),
+                ']' => (TokKind::RBracket, 1),
+                ',' => (TokKind::Comma, 1),
+                ';' => (TokKind::Semi, 1),
+                '.' => (TokKind::Dot, 1),
+                ':' if rest.starts_with("::") => (TokKind::DoubleColon, 2),
+                '*' | '/' | '%' => (TokKind::MulOp, 1),
+                '+' | '-' => (TokKind::PlusMinus, 1),
+                '?' => (TokKind::Param, 1),
+                _ => (TokKind::OtherOp, ch.len_utf8()),
+            };
+            toks.push(Tok {
+                start: i,
+                end: i + len,
+                kind,
+            });
+            i += len;
+        }
+        toks
+    }
+
+    let mut cur = masked.to_string();
+    for _ in 0..64 {
+        let raw_toks = tokenize_masked(&cur, regions);
+        let toks: Vec<Tok> = raw_toks
+            .into_iter()
+            .filter(|t| t.kind != TokKind::Comment)
+            .collect();
+        let Some(div_idx) = toks.iter().enumerate().find_map(|(idx, tok)| {
+            let TokKind::Word(w) = &tok.kind else {
+                return None;
+            };
+            if !w.eq_ignore_ascii_case("DIV") {
+                return None;
+            }
+            let prev = idx.checked_sub(1).and_then(|p| toks.get(p))?;
+            if is_value_end(prev) && toks.get(idx + 1).is_some() {
+                Some(idx)
+            } else {
+                None
+            }
+        }) else {
+            break;
+        };
+
+        // Find LHS start (multiplicative operand) going backwards from div_idx.
+        let mut lhs_tok_idx = div_idx;
+        let mut depth = 0usize;
+        let mut case_depth = 0usize;
+        let mut j = div_idx;
+        while j > 0 {
+            j -= 1;
+            let Some(tok) = toks.get(j) else {
+                break;
+            };
+            match &tok.kind {
+                TokKind::RParen | TokKind::RBracket => {
+                    depth += 1;
+                    lhs_tok_idx = j;
+                }
+                TokKind::LParen | TokKind::LBracket => {
+                    if depth > 0 {
+                        depth -= 1;
+                        lhs_tok_idx = j;
+                    } else {
+                        break;
+                    }
+                }
+                _ if depth > 0 => {
+                    lhs_tok_idx = j;
+                }
+                TokKind::Word(w) if w.eq_ignore_ascii_case("END") => {
+                    case_depth += 1;
+                    lhs_tok_idx = j;
+                }
+                TokKind::Word(w) if w.eq_ignore_ascii_case("CASE") => {
+                    if case_depth > 0 {
+                        case_depth -= 1;
+                        lhs_tok_idx = j;
+                    } else {
+                        break;
+                    }
+                }
+                _ if case_depth > 0 => {
+                    lhs_tok_idx = j;
+                }
+                TokKind::Number
+                | TokKind::Quoted
+                | TokKind::IdentPlaceholder
+                | TokKind::Param
+                | TokKind::Dot
+                | TokKind::DoubleColon
+                | TokKind::MulOp => {
+                    lhs_tok_idx = j;
+                }
+                TokKind::PlusMinus => {
+                    let prev_tok = j.checked_sub(1).and_then(|p| toks.get(p));
+                    let is_unary = prev_tok.is_none_or(|pt| !is_value_end(pt));
+                    if is_unary {
+                        lhs_tok_idx = j;
+                    } else {
+                        break;
+                    }
+                }
+                TokKind::Word(w) if w.eq_ignore_ascii_case("CAST") || !is_non_value_keyword(w) => {
+                    lhs_tok_idx = j;
+                }
+                TokKind::OtherOp if cur.get(tok.start..tok.end) == Some("~") => {
+                    let prev_tok = j.checked_sub(1).and_then(|p| toks.get(p));
+                    if prev_tok.is_none_or(|pt| !is_value_end(pt)) {
+                        lhs_tok_idx = j;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        // Find RHS end (one primary/postfix expression with optional unary +/-/~) forwards from div_idx + 1.
+        let mut k = div_idx + 1;
+        while let Some(tok) = toks.get(k) {
+            if matches!(tok.kind, TokKind::PlusMinus)
+                || (tok.kind == TokKind::OtherOp && cur.get(tok.start..tok.end) == Some("~"))
+            {
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        let mut rhs_end_tok: usize;
+        if let Some(first) = toks.get(k) {
+            match &first.kind {
+                TokKind::LParen => {
+                    let mut d = 1usize;
+                    k += 1;
+                    while let Some(t) = toks.get(k) {
+                        if t.kind == TokKind::LParen {
+                            d += 1;
+                        } else if t.kind == TokKind::RParen {
+                            d -= 1;
+                            if d == 0 {
+                                k += 1;
+                                break;
+                            }
+                        }
+                        k += 1;
+                    }
+                    rhs_end_tok = k;
+                }
+                TokKind::Word(w) if w.eq_ignore_ascii_case("CASE") => {
+                    let mut cd = 1usize;
+                    k += 1;
+                    while let Some(t) = toks.get(k) {
+                        if let TokKind::Word(kw) = &t.kind {
+                            if kw.eq_ignore_ascii_case("CASE") {
+                                cd += 1;
+                            } else if kw.eq_ignore_ascii_case("END") {
+                                cd -= 1;
+                                if cd == 0 {
+                                    k += 1;
+                                    break;
+                                }
+                            }
+                        }
+                        k += 1;
+                    }
+                    rhs_end_tok = k;
+                }
+                TokKind::Number
+                | TokKind::Quoted
+                | TokKind::IdentPlaceholder
+                | TokKind::Param
+                | TokKind::Word(_) => {
+                    k += 1;
+                    rhs_end_tok = k;
+                }
+                _ => break,
+            }
+            // Consume postfix chains: `.ident`, `::type`, `(...)`, `[...]`
+            while let Some(t) = toks.get(rhs_end_tok) {
+                match t.kind {
+                    TokKind::Dot | TokKind::DoubleColon => {
+                        if toks.get(rhs_end_tok + 1).is_some() {
+                            rhs_end_tok += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    TokKind::LParen => {
+                        let mut d = 1usize;
+                        let mut p = rhs_end_tok + 1;
+                        while let Some(inner) = toks.get(p) {
+                            if inner.kind == TokKind::LParen {
+                                d += 1;
+                            } else if inner.kind == TokKind::RParen {
+                                d -= 1;
+                                if d == 0 {
+                                    p += 1;
+                                    break;
+                                }
+                            }
+                            p += 1;
+                        }
+                        rhs_end_tok = p;
+                    }
+                    TokKind::LBracket => {
+                        let mut d = 1usize;
+                        let mut p = rhs_end_tok + 1;
+                        while let Some(inner) = toks.get(p) {
+                            if inner.kind == TokKind::LBracket {
+                                d += 1;
+                            } else if inner.kind == TokKind::RBracket {
+                                d -= 1;
+                                if d == 0 {
+                                    p += 1;
+                                    break;
+                                }
+                            }
+                            p += 1;
+                        }
+                        rhs_end_tok = p;
+                    }
+                    _ => break,
+                }
+            }
+        } else {
+            break;
+        }
+
+        let (Some(lhs_first), Some(lhs_last), Some(rhs_first), Some(rhs_last)) = (
+            toks.get(lhs_tok_idx),
+            div_idx.checked_sub(1).and_then(|p| toks.get(p)),
+            toks.get(div_idx + 1),
+            rhs_end_tok.checked_sub(1).and_then(|p| toks.get(p)),
+        ) else {
+            break;
+        };
+        if lhs_first.start > lhs_last.end || rhs_first.start > rhs_last.end {
+            break;
+        }
+        let lhs_str = cur.get(lhs_first.start..lhs_last.end).unwrap_or("").trim();
+        let rhs_str = cur.get(rhs_first.start..rhs_last.end).unwrap_or("").trim();
+        let before = cur.get(..lhs_first.start).unwrap_or("");
+        let after = cur.get(rhs_last.end..).unwrap_or("");
+        cur = format!("{before}__mysql_int_div({lhs_str}, {rhs_str}){after}");
+    }
+    cur
 }
 
 // =========================================================================
@@ -2132,7 +3219,7 @@ mod tests {
             translate("UPDATE acct SET credit=5--1 WHERE id=1"),
             "UPDATE acct SET credit=5- -1 WHERE id=1"
         );
-        assert_eq!(translate("SELECT 5---1"), "SELECT 5- - -1");
+        assert_eq!(translate("SELECT 5---1"), "SELECT 5-1");
         // Whitespace, a control character or the end make it a comment.
         for sql in [
             "SELECT 1 -- TINYINT(1)",
@@ -2265,5 +3352,81 @@ mod tests {
         // MySQL's doubled-backtick escape collapses to one backtick, and the
         // result is then not a plain name.
         assert_eq!(render_backtick_identifier("a``b"), "\"a`b\"");
+    }
+
+    #[test]
+    fn http10_decode_wire_sql_bytes_handles_binary_escapes_and_hex_literals() {
+        // Raw invalid UTF-8 inside single quotes stays preserved as decode(..., 'hex')
+        let raw = b"INSERT INTO t VALUES ('\xFF\x00\xFE\\Z')";
+        let decoded = decode_wire_sql_bytes(raw);
+        assert!(decoded.contains("decode('ff00fe1a', 'hex')"), "{decoded}");
+
+        // X'...' and 0x... and _binary'...'
+        let xlit = translate("INSERT INTO t VALUES (X'deadbeef', 0xcafe, _binary'hi')");
+        assert!(xlit.contains("decode('deadbeef', 'hex')"), "{xlit}");
+        assert!(xlit.contains("decode('cafe', 'hex')"), "{xlit}");
+        assert!(xlit.contains("decode('6869', 'hex')"), "{xlit}");
+    }
+
+    #[test]
+    fn http12_alter_table_preserves_sibling_clauses_and_rewrites_keys() {
+        let sql = "ALTER TABLE wp_posts ADD COLUMN extra INT NOT NULL DEFAULT 0, \
+                   ADD PRIMARY KEY (id), ADD UNIQUE KEY idx_slug (slug), \
+                   ADD KEY idx_status (status, post_date), ADD FULLTEXT KEY idx_ft (title)";
+        let out = translate(sql);
+        assert!(out.contains("ADD COLUMN extra INT NOT NULL DEFAULT 0"), "{out}");
+        assert!(out.contains("ADD PRIMARY KEY (id)"), "{out}");
+        assert!(out.contains("ADD CONSTRAINT idx_slug UNIQUE (slug)"), "{out}");
+        assert!(out.contains("CREATE INDEX idx_status ON wp_posts (status, post_date)"), "{out}");
+        assert!(out.contains("CREATE INDEX idx_ft ON wp_posts USING gin (title)"), "{out}");
+    }
+
+    #[test]
+    fn http14_double_dash_without_whitespace_is_not_a_comment() {
+        let out = translate("SELECT 1--1 AS two, 5--2 AS seven");
+        assert!(out.contains("- -1"), "{out}");
+        assert!(out.contains("- -2"), "{out}");
+        let real_comment = translate("SELECT 1 -- comment here\n+ 2");
+        assert!(!real_comment.contains("- -"), "{real_comment}");
+    }
+
+    #[test]
+    fn integer_div_and_replace_set_and_like_to_ilike() {
+        let div_sql = translate("SELECT 7 DIV 2, (1 + 8) div 4, a.x DIV b.y FROM t");
+        assert!(div_sql.contains("__mysql_int_div(7, 2)"), "{div_sql}");
+        assert!(div_sql.contains("__mysql_int_div((1 + 8), 4)"), "{div_sql}");
+        assert!(div_sql.contains("__mysql_int_div(a.x, b.y)"), "{div_sql}");
+
+        let rep = translate("REPLACE LOW_PRIORITY t SET id = 1, name = 'a'");
+        assert_eq!(rep, "INSERT OR REPLACE INTO t (id, name) VALUES (1, 'a')");
+
+        let like_q = translate("SELECT * FROM wp_posts WHERE post_title LIKE '%Hello%'");
+        assert!(like_q.contains("ILIKE '%Hello%'"), "{like_q}");
+
+        let like_bin = translate("SELECT * FROM wp_posts WHERE post_title LIKE BINARY '%Hello%'");
+        assert!(!like_bin.contains("ILIKE"), "{like_bin}");
+        assert!(like_bin.contains("LIKE '%Hello%'"), "{like_bin}");
+
+        let show_like = translate("SHOW VARIABLES LIKE 'sql_mode'");
+        assert!(!show_like.contains("ILIKE"), "{show_like}");
+    }
+
+    #[test]
+    fn c2_1_unifies_dash_operators_vs_comments() {
+        assert_eq!(translate("SELECT 5--1"), "SELECT 5- -1");
+        assert_eq!(translate("SELECT 5---1"), "SELECT 5-1");
+        assert_eq!(translate("SELECT 5----1"), "SELECT 5- -1");
+        assert_eq!(translate("SELECT 5 -- 1"), "SELECT 5 -- 1");
+        assert_eq!(translate("SELECT 5 --- 1"), "SELECT 5 - 1");
+        assert_eq!(translate("SELECT 5 ---- 1"), "SELECT 5 - - 1");
+        assert_eq!(translate("SELECT 5----- 1"), "SELECT 5- 1");
+        assert_eq!(translate("SELECT -- -1"), "SELECT -- -1");
+        assert_eq!(translate("SELECT 5--comment"), "SELECT 5- -comment");
+        assert_eq!(translate("SELECT 5--"), "SELECT 5--");
+
+        let decoded_hex = decode_wire_sql_bytes(b"SELECT 5 --- X'61'");
+        assert!(decoded_hex.contains("decode('61', 'hex')"), "{decoded_hex}");
+        let decoded_bin = decode_wire_sql_bytes(b"SELECT 5 --- '\xFF'");
+        assert!(decoded_bin.contains("decode('ff', 'hex')"), "{decoded_bin}");
     }
 }

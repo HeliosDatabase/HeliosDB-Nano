@@ -1210,6 +1210,8 @@ pub struct Executor<'a> {
     /// The statement was found to do nothing that may not be done again, its subqueries
     /// included.
     may_run_again: bool,
+    /// Depth guard for recursive `plan_to_operator` calls.
+    operator_depth: std::cell::Cell<usize>,
 }
 
 impl<'a> Executor<'a> {
@@ -1240,6 +1242,7 @@ impl<'a> Executor<'a> {
             own_snapshot: false,
             joins_in_pieces: false,
             may_run_again: false,
+            operator_depth: std::cell::Cell::new(0),
         }
     }
 
@@ -1270,6 +1273,7 @@ impl<'a> Executor<'a> {
             own_snapshot: false,
             joins_in_pieces: false,
             may_run_again: false,
+            operator_depth: std::cell::Cell::new(0),
         }
     }
 
@@ -1635,6 +1639,7 @@ impl<'a> Executor<'a> {
             own_snapshot: true,
             joins_in_pieces: false,
             may_run_again: self.may_run_again,
+            operator_depth: std::cell::Cell::new(self.operator_depth.get()),
         }
     }
 
@@ -1667,6 +1672,9 @@ impl<'a> Executor<'a> {
         let plan = guarded.as_deref().unwrap_or(plan);
         let ai_folded = crate::sql::ai_fold::fold_const_ai_in_plan(plan, &self.parameters)?;
         let plan = ai_folded.as_ref().unwrap_or(plan);
+        if let Some(storage) = self.storage {
+            storage.index_workload().maybe_record_plan(plan);
+        }
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);
         let mut operator = self.plan_to_operator(plan)?;
         let build_elapsed = build_start.elapsed();
@@ -1737,6 +1745,9 @@ impl<'a> Executor<'a> {
         let plan = guarded.as_deref().unwrap_or(plan);
         let ai_folded = crate::sql::ai_fold::fold_const_ai_in_plan(plan, &self.parameters)?;
         let plan = ai_folded.as_ref().unwrap_or(plan);
+        if let Some(storage) = self.storage {
+            storage.index_workload().maybe_record_plan(plan);
+        }
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);
         let mut operator = self.plan_to_operator(plan)?;
         let schema = operator.schema();
@@ -4057,25 +4068,34 @@ impl<'a> Executor<'a> {
                 Ok(LogicalExpr::Literal(value))
             }
             LogicalExpr::Exists { subquery, negated } => {
+                // In JOIN ... ON, the condition is materialized once before
+                // either join input is scanned. A correlated EXISTS / NOT EXISTS
+                // cannot be evaluated accurately once without an outer row;
+                // refuse it with 0A000 (just like correlated scalar subqueries
+                // in JOIN ... ON) instead of silently swallowing the error to
+                // false/true and returning wrong join rows.
+                if refuse_correlated_scalar
+                    && (scalar_subquery_reads_outer_by_real_name(subquery)
+                        || scalar_subquery_is_correlated(subquery))
+                {
+                    return Err(crate::sql::scope::correlated_join_subquery_unsupported());
+                }
+
                 // Execute the subquery to check if any rows exist
                 let mut subquery_executor = self.once_subquery_executor();
 
-                // KanttBan #23 phase 2.5: correlated EXISTS
-                // (inner WHERE references outer columns) fails here
-                // with "Column 'a.attrelid' not found in schema"
-                // because we materialise the subquery once with no
-                // outer-row context. drizzle's getColumnsInfoQuery
-                // uses correlated EXISTS for SERIAL detection — true
-                // correlated-subquery support needs nested-loop join
-                // or dependent-rewrite (significant planner work,
-                // deferred). For now: swallow the error and treat
-                // EXISTS as false. drizzle's CASE then falls through
-                // to format_type, which is what we want. Other paths
-                // that need accurate correlated EXISTS will need to
-                // wait for the full implementation.
+                // Non-JOIN paths (e.g. SELECT-list introspection CASE WHEN EXISTS ...)
+                // retain the legacy fallback when an outer column cannot be resolved.
                 let results = match subquery_executor.execute(subquery) {
                     Ok(r) => r,
                     Err(error) if Self::is_subquery_control_error(&error) => return Err(error),
+                    Err(e) if refuse_correlated_scalar => {
+                        if scalar_subquery_is_correlated(subquery) {
+                            tracing::debug!("Correlated EXISTS subquery in a JOIN ... ON condition failed ({e})");
+                            return Err(crate::sql::scope::correlated_join_subquery_unsupported());
+                        }
+                        return Err(e);
+                    }
                     Err(e) => {
                         tracing::debug!(
                             "Correlated EXISTS subquery failed ({e}); falling back to false. \
@@ -6633,6 +6653,21 @@ impl<'a> Executor<'a> {
     /// schema cannot disagree.
     pub(crate) fn plan_to_operator(&mut self, plan: &LogicalPlan) -> Result<Box<dyn PhysicalOperator>> {
         crate::stack_guard::check()?;
+        const MAX_OPERATOR_DEPTH: usize = 128;
+        let depth = self.operator_depth.get();
+        if depth >= MAX_OPERATOR_DEPTH {
+            return Err(Error::sql_state(
+                "54001",
+                "query plan exceeds maximum nesting depth",
+            ));
+        }
+        self.operator_depth.set(depth + 1);
+        let res = self.plan_to_operator_guarded(plan);
+        self.operator_depth.set(depth);
+        res
+    }
+
+    fn plan_to_operator_guarded(&mut self, plan: &LogicalPlan) -> Result<Box<dyn PhysicalOperator>> {
         // sprinter 6bc4a4040eb7 (phase B3): the executor's layer of the branch
         // DDL backstop. Both DML executor families answer every schema plan on
         // a branch in `EmbeddedDatabase::branch_schema_ddl` before it can get
@@ -6683,6 +6718,7 @@ impl<'a> Executor<'a> {
 
     /// The body of [`Self::plan_to_operator`] (every recursive call goes
     /// through the wrapper, so nested stamped projections are re-tagged too).
+    #[inline(never)]
     fn plan_to_operator_inner(&mut self, plan: &LogicalPlan) -> Result<Box<dyn PhysicalOperator>> {
         match plan {
             LogicalPlan::Scan { .. } => scan::handle_scan(self, plan),
@@ -6702,7 +6738,7 @@ impl<'a> Executor<'a> {
                 tables,
                 mode,
                 wait_policy,
-            } => lock_rows::execute_lock_rows(self, input, tables, *mode, *wait_policy, None),
+            } => self.handle_lock_rows_plan(input, tables, *mode, *wait_policy),
             LogicalPlan::Limit {
                 input,
                 limit,
@@ -6862,9 +6898,35 @@ impl<'a> Executor<'a> {
         if let Some(result) = index_form_scan::try_form_index_for_scan(self, input, predicate)? {
             return Ok(result);
         }
+        // GIN index acceleration for array / FTS predicates.
+        if let Some(result) = scan::try_gin_index_for_scan(self, input, predicate)? {
+            return Ok(result);
+        }
         // Implicit SMFI 2.0 (Bloom / Point Micro-Index / ZoneMap) for unindexed Filter(Scan).
         if let Some(result) = scan::try_smfi_for_filter_scan(self, input, predicate)? {
             return Ok(result);
+        }
+        if let LogicalPlan::Scan {
+            table_name,
+            alias,
+            schema,
+            projection,
+            as_of: Some(as_of_clause),
+        } = input
+        {
+            if !matches!(as_of_clause, crate::sql::logical_plan::AsOfClause::Now)
+                && self.get_cte(table_name).is_none()
+            {
+                let filtered = LogicalPlan::FilteredScan {
+                    table_name: table_name.clone(),
+                    alias: alias.clone(),
+                    schema: schema.clone(),
+                    projection: projection.clone(),
+                    predicate: Some(predicate.clone()),
+                    as_of: Some(as_of_clause.clone()),
+                };
+                return scan::handle_filtered_scan(self, &filtered);
+            }
         }
         let mut input_op = self.plan_to_operator(input)?;
         let input_schema = input_op.schema();
@@ -7069,6 +7131,17 @@ impl<'a> Executor<'a> {
             )
             .with_timeout(self.timeout_ctx.clone()),
         ))
+    }
+
+    #[inline(never)]
+    fn handle_lock_rows_plan(
+        &mut self,
+        input: &LogicalPlan,
+        tables: &[String],
+        mode: crate::storage::row_locks::RowLockMode,
+        wait_policy: crate::storage::row_locks::RowLockWaitPolicy,
+    ) -> Result<Box<dyn PhysicalOperator>> {
+        lock_rows::execute_lock_rows(self, input, tables, mode, wait_policy, None)
     }
 
     #[inline(never)]
@@ -8125,7 +8198,7 @@ impl<'a> Executor<'a> {
                 storage.catalog().drop_pg_type(name, *if_exists)?;
                 self.empty_ddl_result()
             }
-            LogicalPlan::PgUtilityDdl(plan) => crate::sql::pg_ddl_exec::execute(self, plan),
+            LogicalPlan::PgUtilityDdl(pg_plan) => crate::sql::pg_ddl_exec::execute(self, pg_plan),
             LogicalPlan::CreateExtension { name, if_not_exists } => handle_create_extension(self, name, *if_not_exists),
             LogicalPlan::DropExtension { name, if_exists } => {
                 crate::sql::pg_ddl_exec::drop_pg_extension(self.storage_ref(), name, *if_exists)?;
@@ -9793,15 +9866,22 @@ mod union_stack_and_equivalence_tests {
                     .unwrap();
                 assert_eq!(rows_exc_assoc.first().map(|t| t.values.as_slice()), None);
 
-                // 5. 2000-way UNION ALL with PARTITION BY HILBERT branch 0 (no duplicate partition rows)
+                // 5. 64-way UNION ALL (at MAX_LEXICAL_SET_OPS) with PARTITION BY HILBERT branch 0
                 let sql_part = std::iter::once("SELECT a AS v FROM h_u".to_string())
-                    .chain((1..2000_i32).map(|i| format!("SELECT {i} AS v")))
+                    .chain((1..64_i32).map(|i| format!("SELECT {i} AS v")))
                     .collect::<Vec<_>>()
                     .join(" UNION ALL ");
                 let (rows_part, _) = db.query_with_columns(&sql_part).unwrap();
-                assert_eq!(rows_part.len(), 2001);
+                assert_eq!(rows_part.len(), 65);
 
-                // 6. Extreme 4098-way EXCEPT returns clean 54001 without stack overflow
+                // 6. 66-way and extreme 4098-way EXCEPT return clean 54001 without stack overflow
+                let sql_66 = (0..66_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" EXCEPT ");
+                let err_66 = db.query_with_columns(&sql_66).unwrap_err();
+                assert_eq!(err_66.raised_sqlstate(), Some("54001"), "got {err_66}");
+
                 let sql_too_deep = (0..4098_i32)
                     .map(|i| format!("SELECT {i} AS v"))
                     .collect::<Vec<_>>()
@@ -9861,14 +9941,20 @@ mod union_stack_and_equivalence_tests {
                 };
                 drop(exists_plan);
 
-                // 4. 4098-deep SafeStatement validate (54001) + drop
+                // 4. 4098-deep SafeStatement validate (54001) + drop (bypass SQL MAX_LEXICAL_SET_OPS cap)
+                let pg_dialect = crate::sql::pg_dialect::PgDialect;
+                let parse_raw = |s: &str| {
+                    crate::sql::stmt_depth::parse_sql(&pg_dialect, s)
+                        .unwrap()
+                        .into_iter()
+                        .next()
+                        .unwrap()
+                };
                 let sql_4098_except = (0..4098_i32)
                     .map(|i| format!("SELECT {i} AS v"))
                     .collect::<Vec<_>>()
                     .join(" EXCEPT ");
-                let stmt_4098 = crate::sql::Parser::new()
-                    .parse_one(&sql_4098_except)
-                    .unwrap();
+                let stmt_4098 = parse_raw(&sql_4098_except);
                 let safe_4098 = SafeStatement::new(stmt_4098);
                 let err = validate_set_op_depth(&safe_4098, MAX_UNBALANCED_SET_OP_DEPTH)
                     .unwrap_err();
@@ -9880,9 +9966,7 @@ mod union_stack_and_equivalence_tests {
                     .map(|i| format!("SELECT {i} AS v"))
                     .collect::<Vec<_>>()
                     .join(" UNION ALL ");
-                let stmt_union = crate::sql::Parser::new()
-                    .parse_one(&sql_4098_union)
-                    .unwrap();
+                let stmt_union = parse_raw(&sql_4098_union);
                 let safe_union = SafeStatement::new(stmt_union);
                 validate_set_op_depth(&safe_union, MAX_UNBALANCED_SET_OP_DEPTH).unwrap();
                 drop(safe_union);
@@ -9892,9 +9976,7 @@ mod union_stack_and_equivalence_tests {
                     .map(|i| format!("SELECT {i} AS v"))
                     .collect::<Vec<_>>()
                     .join(" EXCEPT ");
-                let stmt_3000 = crate::sql::Parser::new()
-                    .parse_one(&sql_3000_except)
-                    .unwrap();
+                let stmt_3000 = parse_raw(&sql_3000_except);
                 let safe_3000 = SafeStatement::new(stmt_3000);
                 validate_set_op_depth(&safe_3000, MAX_UNBALANCED_SET_OP_DEPTH).unwrap();
                 let cloned = safe_3000.clone();
@@ -9905,9 +9987,7 @@ mod union_stack_and_equivalence_tests {
                 let coalesce_sql = format!(
                     "SELECT * FROM (SELECT COALESCE(({sql_3000_except}), 0) AS v) AS sub"
                 );
-                let stmt_coalesce = crate::sql::Parser::new()
-                    .parse_one(&coalesce_sql)
-                    .unwrap();
+                let stmt_coalesce = parse_raw(&coalesce_sql);
                 let safe_coalesce = SafeStatement::new(stmt_coalesce);
                 validate_set_op_depth(&safe_coalesce, MAX_UNBALANCED_SET_OP_DEPTH).unwrap();
                 let cloned_coalesce = safe_coalesce.clone();
@@ -9918,7 +9998,7 @@ mod union_stack_and_equivalence_tests {
                 let win_sql = format!(
                     "SELECT count(*) OVER (PARTITION BY ({sql_4098_except}))"
                 );
-                let stmt_win = crate::sql::Parser::new().parse_one(&win_sql).unwrap();
+                let stmt_win = parse_raw(&win_sql);
                 let safe_win = SafeStatement::new(stmt_win);
                 let err_win = validate_set_op_depth(&safe_win, MAX_UNBALANCED_SET_OP_DEPTH)
                     .unwrap_err();
@@ -9930,7 +10010,7 @@ mod union_stack_and_equivalence_tests {
                     "INSERT INTO t VALUES (1, 2) ON CONFLICT (id) \
                      DO UPDATE SET v = ({sql_4098_except})"
                 );
-                let stmt_upsert = crate::sql::Parser::new().parse_one(&upsert_sql).unwrap();
+                let stmt_upsert = parse_raw(&upsert_sql);
                 let safe_upsert = SafeStatement::new(stmt_upsert);
                 let err_upsert =
                     validate_set_op_depth(&safe_upsert, MAX_UNBALANCED_SET_OP_DEPTH)
@@ -9944,9 +10024,7 @@ mod union_stack_and_equivalence_tests {
 
                 // 10. PREPARE ... AS CREATE VIEW ... AS <3000-way EXCEPT> format & clone
                 let prep_view_sql = format!("PREPARE p AS CREATE VIEW v AS {sql_3000_except}");
-                let stmt_pv = crate::sql::Parser::new()
-                    .parse_one(&prep_view_sql)
-                    .unwrap();
+                let stmt_pv = parse_raw(&prep_view_sql);
                 let safe_pv = SafeStatement::new(stmt_pv);
                 validate_set_op_depth(&safe_pv, MAX_UNBALANCED_SET_OP_DEPTH).unwrap();
                 let cloned_pv = safe_pv.clone();
@@ -9960,46 +10038,42 @@ mod union_stack_and_equivalence_tests {
     }
 
     #[test]
-    fn sql_4096_except_and_4098_union_all_and_subquery_on_2mib_stack() {
+    fn sql_64_except_and_union_all_pass_and_65_plus_reject_54001_on_2mib_stack() {
         let handle = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
                 let db = EmbeddedDatabase::new_in_memory().unwrap();
 
-                // 1. 4096-way EXCEPT succeeds
-                let sql_4096 = (0..4096_i32)
+                // 1. 64-way EXCEPT (63 set ops, <= MAX_LEXICAL_SET_OPS) succeeds
+                let sql_64 = (0..64_i32)
                     .map(|i| format!("SELECT {i} AS v"))
                     .collect::<Vec<_>>()
                     .join(" EXCEPT ");
-                let (rows, _) = db.query_with_columns(&sql_4096).unwrap();
+                let (rows, _) = db.query_with_columns(&sql_64).unwrap();
                 assert_eq!(rows.len(), 1);
                 assert_eq!(
                     rows.first().map(|t| t.values.as_slice()),
                     Some([Value::Int4(0)].as_slice())
                 );
 
-                // 2. 4098-way UNION ALL succeeds (contiguous flattening)
-                let sql_4098_union = (0..4098_i32)
+                // 2. 64-way UNION ALL (63 set ops) succeeds
+                let sql_64_union = (0..64_i32)
                     .map(|i| format!("SELECT {i} AS v"))
                     .collect::<Vec<_>>()
                     .join(" UNION ALL ");
-                let (rows, _) = db.query_with_columns(&sql_4098_union).unwrap();
-                assert_eq!(rows.len(), 4098);
+                let (rows, _) = db.query_with_columns(&sql_64_union).unwrap();
+                assert_eq!(rows.len(), 64);
                 assert_eq!(
                     rows.first().map(|t| t.values.as_slice()),
                     Some([Value::Int4(0)].as_slice())
                 );
                 assert_eq!(
-                    rows.get(4097).map(|t| t.values.as_slice()),
-                    Some([Value::Int4(4097)].as_slice())
+                    rows.get(63).map(|t| t.values.as_slice()),
+                    Some([Value::Int4(63)].as_slice())
                 );
 
-                // 3. 3000-way EXCEPT in FROM subquery and EXPLAIN
-                let sql_3000 = (0..3000_i32)
-                    .map(|i| format!("SELECT {i} AS v"))
-                    .collect::<Vec<_>>()
-                    .join(" EXCEPT ");
-                let sub_sql = format!("SELECT * FROM ({sql_3000}) AS sub");
+                // 3. 64-way EXCEPT in FROM subquery and EXPLAIN
+                let sub_sql = format!("SELECT * FROM ({sql_64}) AS sub");
                 let (sub_rows, _) = db.query_with_columns(&sub_sql).unwrap();
                 assert_eq!(sub_rows.len(), 1);
                 assert_eq!(
@@ -10007,21 +10081,27 @@ mod union_stack_and_equivalence_tests {
                     Some([Value::Int4(0)].as_slice())
                 );
 
-                let explain_sql = format!("EXPLAIN {sql_3000}");
+                let explain_sql = format!("EXPLAIN {sql_64}");
                 let (explain_rows, _) = db.query_with_columns(&explain_sql).unwrap();
                 assert_ne!(explain_rows, [] as [crate::Tuple; 0]);
 
-                // 4. 4098-way EXCEPT returns clean 54001
+                // 4. 66-way (65 set ops) and 4098-way EXCEPT return clean 54001
+                for n in [66_i32, 4098_i32] {
+                    let sql_over = (0..n)
+                        .map(|i| format!("SELECT {i} AS v"))
+                        .collect::<Vec<_>>()
+                        .join(" EXCEPT ");
+                    let err = db.query_with_columns(&sql_over).unwrap_err();
+                    assert_eq!(err.raised_sqlstate(), Some("54001"), "n={n} got {err}");
+                }
                 let sql_4098_except = (0..4098_i32)
                     .map(|i| format!("SELECT {i} AS v"))
                     .collect::<Vec<_>>()
                     .join(" EXCEPT ");
-                let err = db.query_with_columns(&sql_4098_except).unwrap_err();
-                assert_eq!(err.raised_sqlstate(), Some("54001"), "got {err}");
 
-                // 5. Deep subquery inside COALESCE / IS NULL in FROM subquery
+                // 5. Subquery inside COALESCE / IS NULL in FROM subquery
                 let coalesce_sub_sql = format!(
-                    "SELECT * FROM (SELECT COALESCE(({sql_3000}), 0) AS v) AS sub"
+                    "SELECT * FROM (SELECT COALESCE(({sql_64}), 0) AS v) AS sub"
                 );
                 let (c_rows, _) = db.query_with_columns(&coalesce_sub_sql).unwrap();
                 assert_eq!(c_rows.len(), 1);
@@ -10031,7 +10111,7 @@ mod union_stack_and_equivalence_tests {
                 );
 
                 let is_null_sub_sql = format!(
-                    "SELECT * FROM (SELECT ({sql_3000}) IS NULL AS is_null) AS sub"
+                    "SELECT * FROM (SELECT ({sql_64}) IS NULL AS is_null) AS sub"
                 );
                 let (n_rows, _) = db.query_with_columns(&is_null_sub_sql).unwrap();
                 assert_eq!(n_rows.len(), 1);

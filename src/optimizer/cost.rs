@@ -263,104 +263,221 @@ impl CostEstimator {
         &mut self.stats
     }
 
-    /// Estimate the cost of executing a logical plan
+    /// Estimate the cost of executing a logical plan (iterative post-order traversal).
+    #[inline(never)]
     pub fn estimate_cost(&self, plan: &LogicalPlan) -> Result<f64> {
-        match plan {
-            LogicalPlan::Scan {
-                table_name, projection, ..
-            } => self.estimate_scan_cost(table_name, projection.as_ref()),
-            LogicalPlan::Filter { input, predicate } => {
-                let input_cost = self.estimate_cost(input)?;
-                let filter_cost = self.estimate_filter_cost(input, predicate)?;
-                Ok(input_cost + filter_cost)
-            }
-            LogicalPlan::Project { input, exprs, .. } => {
-                let input_cost = self.estimate_cost(input)?;
-                let cardinality = self.estimate_cardinality(input)?;
-                let project_cost = cardinality * self.params.cpu_tuple_cost * (exprs.len() as f64);
-                Ok(input_cost + project_cost)
-            }
-            LogicalPlan::Join { left, right, .. } => self.estimate_join_cost(left, right),
-            LogicalPlan::Aggregate {
-                input,
-                group_by,
-                aggr_exprs,
-                ..
-            } => {
-                let input_cost = self.estimate_cost(input)?;
-                let cardinality = self.estimate_cardinality(input)?;
-                // Cost of aggregation is roughly O(n log n) for sorting/hashing
-                let agg_cost = cardinality
-                    * cardinality.ln()
-                    * self.params.cpu_tuple_cost
-                    * ((group_by.len() + aggr_exprs.len()) as f64);
-                Ok(input_cost + agg_cost)
-            }
-            LogicalPlan::Sort { input, exprs, .. } => {
-                let input_cost = self.estimate_cost(input)?;
-                let cardinality = self.estimate_cardinality(input)?;
-                // O(n log n) sorting cost
-                let sort_cost = cardinality * cardinality.ln() * self.params.cpu_tuple_cost * (exprs.len() as f64);
-                Ok(input_cost + sort_cost)
-            }
-            LogicalPlan::Limit { input, limit, .. } => {
-                let input_cost = self.estimate_cost(input)?;
-                let cardinality = self.estimate_cardinality(input)?;
-                // Limit can short-circuit execution
-                let limit_factor = (*limit as f64) / cardinality.max(1.0);
-                Ok(input_cost * limit_factor.min(1.0))
-            }
-            LogicalPlan::LockRows { input, .. } => self.estimate_cost(input),
-            _ => {
-                // For DDL and other operations, return minimal cost
-                Ok(1.0)
-            }
+        enum Step<'a> {
+            Visit(&'a LogicalPlan),
+            Filter {
+                input: &'a LogicalPlan,
+                predicate: &'a LogicalExpr,
+            },
+            Project {
+                input: &'a LogicalPlan,
+                expr_count: usize,
+            },
+            Join {
+                left: &'a LogicalPlan,
+                right: &'a LogicalPlan,
+            },
+            Aggregate {
+                input: &'a LogicalPlan,
+                factor_count: usize,
+            },
+            Sort {
+                input: &'a LogicalPlan,
+                expr_count: usize,
+            },
+            Limit {
+                input: &'a LogicalPlan,
+                limit: usize,
+            },
         }
-    }
 
-    /// Estimate cardinality (number of rows) for a plan
-    pub fn estimate_cardinality(&self, plan: &LogicalPlan) -> Result<f64> {
-        match plan {
-            LogicalPlan::Scan { table_name, .. } => {
-                let stats = self.stats.get_table_stats(table_name).ok_or_else(|| {
-                    Error::query_execution(format!("No statistics available for table '{}'", table_name))
-                })?;
-                Ok(stats.row_count as f64)
-            }
-            LogicalPlan::Filter { input, predicate } => {
-                let input_cardinality = self.estimate_cardinality(input)?;
-                let selectivity = self.estimate_selectivity(input, predicate)?;
-                Ok(input_cardinality * selectivity)
-            }
-            LogicalPlan::Project { input, .. } => {
-                // Projection doesn't change cardinality
-                self.estimate_cardinality(input)
-            }
-            LogicalPlan::Join { left, right, .. } => {
-                // For simplicity, assume cross product / 10 (very conservative)
-                let left_card = self.estimate_cardinality(left)?;
-                let right_card = self.estimate_cardinality(right)?;
-                Ok((left_card * right_card) / 10.0)
-            }
-            LogicalPlan::Aggregate { input, group_by, .. } => {
-                if group_by.is_empty() {
-                    // No GROUP BY - single aggregate row
-                    Ok(1.0)
-                } else {
-                    // Estimate based on distinct values in group by columns
-                    let input_cardinality = self.estimate_cardinality(input)?;
-                    // Assume 10% reduction in cardinality from grouping
-                    Ok(input_cardinality * 0.1)
+        let mut work = vec![Step::Visit(plan)];
+        let mut out: Vec<f64> = Vec::new();
+
+        while let Some(step) = work.pop() {
+            match step {
+                Step::Visit(mut cur) => loop {
+                    match cur {
+                        LogicalPlan::Scan {
+                            table_name, projection, ..
+                        } => {
+                            out.push(self.estimate_scan_cost(table_name, projection.as_ref())?);
+                            break;
+                        }
+                        LogicalPlan::Filter { input, predicate } => {
+                            work.push(Step::Filter { input, predicate });
+                            cur = input;
+                        }
+                        LogicalPlan::Project { input, exprs, .. } => {
+                            work.push(Step::Project {
+                                input,
+                                expr_count: exprs.len(),
+                            });
+                            cur = input;
+                        }
+                        LogicalPlan::Join { left, right, .. } => {
+                            work.push(Step::Join { left, right });
+                            work.push(Step::Visit(right));
+                            cur = left;
+                        }
+                        LogicalPlan::Aggregate {
+                            input,
+                            group_by,
+                            aggr_exprs,
+                            ..
+                        } => {
+                            work.push(Step::Aggregate {
+                                input,
+                                factor_count: group_by.len() + aggr_exprs.len(),
+                            });
+                            cur = input;
+                        }
+                        LogicalPlan::Sort { input, exprs, .. } => {
+                            work.push(Step::Sort {
+                                input,
+                                expr_count: exprs.len(),
+                            });
+                            cur = input;
+                        }
+                        LogicalPlan::Limit { input, limit, .. } => {
+                            work.push(Step::Limit { input, limit: *limit });
+                            cur = input;
+                        }
+                        LogicalPlan::LockRows { input, .. } => {
+                            cur = input;
+                        }
+                        _ => {
+                            out.push(1.0);
+                            break;
+                        }
+                    }
+                },
+                Step::Filter { input, predicate } => {
+                    let input_cost = out.pop().unwrap_or(0.0);
+                    let filter_cost = self.estimate_filter_cost(input, predicate)?;
+                    out.push(input_cost + filter_cost);
+                }
+                Step::Project { input, expr_count } => {
+                    let input_cost = out.pop().unwrap_or(0.0);
+                    let cardinality = self.estimate_cardinality(input)?;
+                    let project_cost = cardinality * self.params.cpu_tuple_cost * (expr_count as f64);
+                    out.push(input_cost + project_cost);
+                }
+                Step::Join { left, right } => {
+                    let right_cost = out.pop().unwrap_or(0.0);
+                    let left_cost = out.pop().unwrap_or(0.0);
+                    let left_card = self.estimate_cardinality(left)?;
+                    let right_card = self.estimate_cardinality(right)?;
+                    let build_cost = left_card.min(right_card) * self.params.cpu_tuple_cost * 2.0;
+                    let probe_cost = left_card.max(right_card) * self.params.cpu_tuple_cost;
+                    out.push(left_cost + right_cost + build_cost + probe_cost);
+                }
+                Step::Aggregate { input, factor_count } => {
+                    let input_cost = out.pop().unwrap_or(0.0);
+                    let cardinality = self.estimate_cardinality(input)?;
+                    let agg_cost =
+                        cardinality * cardinality.ln() * self.params.cpu_tuple_cost * (factor_count as f64);
+                    out.push(input_cost + agg_cost);
+                }
+                Step::Sort { input, expr_count } => {
+                    let input_cost = out.pop().unwrap_or(0.0);
+                    let cardinality = self.estimate_cardinality(input)?;
+                    let sort_cost =
+                        cardinality * cardinality.ln() * self.params.cpu_tuple_cost * (expr_count as f64);
+                    out.push(input_cost + sort_cost);
+                }
+                Step::Limit { input, limit } => {
+                    let input_cost = out.pop().unwrap_or(0.0);
+                    let cardinality = self.estimate_cardinality(input)?;
+                    let limit_factor = (limit as f64) / cardinality.max(1.0);
+                    out.push(input_cost * limit_factor.min(1.0));
                 }
             }
-            LogicalPlan::Sort { input, .. } => {
-                // Sort doesn't change cardinality
-                self.estimate_cardinality(input)
-            }
-            LogicalPlan::Limit { limit, .. } => Ok(*limit as f64),
-            LogicalPlan::LockRows { input, .. } => self.estimate_cardinality(input),
-            _ => Ok(1.0),
         }
+
+        Ok(out.pop().unwrap_or(1.0))
+    }
+
+    /// Estimate cardinality (number of rows) for a plan (iterative post-order traversal).
+    #[inline(never)]
+    pub fn estimate_cardinality(&self, plan: &LogicalPlan) -> Result<f64> {
+        enum Step<'a> {
+            Visit(&'a LogicalPlan),
+            Filter {
+                input: &'a LogicalPlan,
+                predicate: &'a LogicalExpr,
+            },
+            Join,
+            AggregateNonEmpty,
+        }
+
+        let mut work = vec![Step::Visit(plan)];
+        let mut out: Vec<f64> = Vec::new();
+
+        while let Some(step) = work.pop() {
+            match step {
+                Step::Visit(mut cur) => loop {
+                    match cur {
+                        LogicalPlan::Scan { table_name, .. } => {
+                            let stats = self.stats.get_table_stats(table_name).ok_or_else(|| {
+                                Error::query_execution(format!("No statistics available for table '{}'", table_name))
+                            })?;
+                            out.push(stats.row_count as f64);
+                            break;
+                        }
+                        LogicalPlan::Filter { input, predicate } => {
+                            work.push(Step::Filter { input, predicate });
+                            cur = input;
+                        }
+                        LogicalPlan::Project { input, .. }
+                        | LogicalPlan::Sort { input, .. }
+                        | LogicalPlan::LockRows { input, .. } => {
+                            cur = input;
+                        }
+                        LogicalPlan::Join { left, right, .. } => {
+                            work.push(Step::Join);
+                            work.push(Step::Visit(right));
+                            cur = left;
+                        }
+                        LogicalPlan::Aggregate { input, group_by, .. } => {
+                            if group_by.is_empty() {
+                                out.push(1.0);
+                                break;
+                            }
+                            work.push(Step::AggregateNonEmpty);
+                            cur = input;
+                        }
+                        LogicalPlan::Limit { limit, .. } => {
+                            out.push(*limit as f64);
+                            break;
+                        }
+                        _ => {
+                            out.push(1.0);
+                            break;
+                        }
+                    }
+                },
+                Step::Filter { input, predicate } => {
+                    let input_cardinality = out.pop().unwrap_or(1.0);
+                    let selectivity = self.estimate_selectivity(input, predicate)?;
+                    out.push(input_cardinality * selectivity);
+                }
+                Step::Join => {
+                    let right_card = out.pop().unwrap_or(1.0);
+                    let left_card = out.pop().unwrap_or(1.0);
+                    out.push((left_card * right_card) / 10.0);
+                }
+                Step::AggregateNonEmpty => {
+                    let input_cardinality = out.pop().unwrap_or(1.0);
+                    out.push(input_cardinality * 0.1);
+                }
+            }
+        }
+
+        Ok(out.pop().unwrap_or(1.0))
     }
 
     /// Estimate scan cost
@@ -397,21 +514,6 @@ impl CostEstimator {
         // Cost of evaluating predicate on each row
         let eval_cost = cardinality * self.params.cpu_tuple_cost * Self::estimate_expr_complexity(predicate);
         Ok(eval_cost)
-    }
-
-    /// Estimate join cost
-    fn estimate_join_cost(&self, left: &LogicalPlan, right: &LogicalPlan) -> Result<f64> {
-        let left_cost = self.estimate_cost(left)?;
-        let right_cost = self.estimate_cost(right)?;
-        let left_card = self.estimate_cardinality(left)?;
-        let right_card = self.estimate_cardinality(right)?;
-
-        // For now, assume hash join: O(left + right)
-        // Build hash table on smaller side
-        let build_cost = left_card.min(right_card) * self.params.cpu_tuple_cost * 2.0;
-        let probe_cost = left_card.max(right_card) * self.params.cpu_tuple_cost;
-
-        Ok(left_cost + right_cost + build_cost + probe_cost)
     }
 
     /// Estimate selectivity of a predicate (fraction of rows that pass)
@@ -540,16 +642,20 @@ impl CostEstimator {
     }
 
     /// Extract table name from a plan (for statistics lookup)
-    fn extract_table_name(plan: &LogicalPlan) -> Option<String> {
-        match plan {
-            LogicalPlan::Scan { table_name, .. } => Some(table_name.clone()),
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Project { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. }
-            | LogicalPlan::Aggregate { input, .. } => Self::extract_table_name(input),
-            _ => None,
+    fn extract_table_name(mut plan: &LogicalPlan) -> Option<String> {
+        loop {
+            match plan {
+                LogicalPlan::Scan { table_name, .. } => return Some(table_name.clone()),
+                LogicalPlan::Filter { input, .. }
+                | LogicalPlan::Project { input, .. }
+                | LogicalPlan::Sort { input, .. }
+                | LogicalPlan::Limit { input, .. }
+                | LogicalPlan::LockRows { input, .. }
+                | LogicalPlan::Aggregate { input, .. } => {
+                    plan = input;
+                }
+                _ => return None,
+            }
         }
     }
 }

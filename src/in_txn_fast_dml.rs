@@ -370,6 +370,11 @@ impl EmbeddedDatabase {
             Ok(s) => s,
             Err(e) => return Some(Err(e)),
         };
+        if self.tenant_manager.should_apply_rls(&spec.table_name, "SELECT")
+            || self.shard_declines_fast_read(&spec.table_name)
+        {
+            return None;
+        }
         if !matches!(
             self.storage.cached_table_kind(table_name),
             Ok(storage::TableKind::Table)
@@ -1074,6 +1079,7 @@ impl EmbeddedDatabase {
             || self
                 .storage
                 .has_foreign_uncommitted_pk_removals_for_table(&spec.table_name, txn)
+            || self.storage.should_track_tenant_cdc_for_table(&spec.table_name)
         {
             return None;
         }
@@ -1448,9 +1454,12 @@ impl EmbeddedDatabase {
                 }
             }
             let key = storage::StorageEngine::build_data_key(&spec.table_name, row_id);
-            let serialized = match bincode::serialize(&new_tuple) {
+            let serialized = match storage::row_format_v2::encode_row_for_storage(
+                &new_tuple,
+                self.storage.config().storage.row_format_v2,
+            ) {
                 Ok(b) => b,
-                Err(e) => return Some(Err(Error::storage(format!("Failed to serialize tuple: {e}")))),
+                Err(e) => return Some(Err(e)),
             };
             Some(txn.put_row_locked_with_tuple(key, serialized, new_tuple).map(|()| 1))
         }

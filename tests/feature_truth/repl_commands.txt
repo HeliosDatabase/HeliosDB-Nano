@@ -11,9 +11,7 @@
 # (see the test), and when a listed command no longer prints its text.
 
 [known_stubs]
-# Says it does nothing.
-\password | admin-cli | nothing changed for | prints where passwords are set; changes nothing
-\set | shell-attach | shell variables are not supported | no shell variables; the command only says so
+# All backslash commands in the registry are implemented (0 known stubs).
 
 [setup]
 \import | shell-attach | \export ft_users seed.csv

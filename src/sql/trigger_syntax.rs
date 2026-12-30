@@ -139,17 +139,100 @@ impl Tok<'_> {
     }
 }
 
-fn tokenize(sql: &str) -> Vec<Tok<'_>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LexMode {
+    Pg,
+    HashComments,
+    Mysql,
+}
+
+fn quoted_span_mysql_mode(text: &str, prev: Option<char>, backslash_escapes: bool) -> Option<usize> {
+    let mut chars = text.char_indices();
+    let (_, first) = chars.next()?;
+    match first {
+        '\'' | '"' => {
+            let mut iter = text.char_indices().skip(1).peekable();
+            while let Some((i, c)) = iter.next() {
+                if backslash_escapes && c == '\\' {
+                    let _ = iter.next();
+                    continue;
+                }
+                if c == first {
+                    if matches!(iter.peek(), Some(&(_, next)) if next == first) {
+                        iter.next();
+                        continue;
+                    }
+                    return Some(i + c.len_utf8());
+                }
+            }
+            Some(text.len())
+        }
+        '`' => {
+            let mut iter = text.char_indices().skip(1).peekable();
+            while let Some((i, c)) = iter.next() {
+                if c == '`' {
+                    if matches!(iter.peek(), Some(&(_, '`'))) {
+                        iter.next();
+                        continue;
+                    }
+                    return Some(i + c.len_utf8());
+                }
+            }
+            Some(text.len())
+        }
+        '-' if text.starts_with("--")
+            && prev != Some('-')
+            && text
+                .as_bytes()
+                .get(2)
+                .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control()) =>
+        {
+            Some(text.find('\n').map_or(text.len(), |i| i + 1))
+        }
+        '/' if text.starts_with("/*") => Some(text.find("*/").map_or(text.len(), |i| i + 2)),
+        '#' if prev != Some('<') && !matches!(text.as_bytes().get(1), Some(b'>' | b'-')) => {
+            Some(text.find('\n').map_or(text.len(), |i| i + 1))
+        }
+        '$' => {
+            let tag_end = text.get(1..)?.find('$')? + 1;
+            let tag = text.get(..=tag_end)?;
+            let inner = tag.get(1..tag.len().saturating_sub(1))?;
+            if inner.starts_with(|c: char| c.is_ascii_digit())
+                || !inner.chars().all(|c| c.is_alphanumeric() || c == '_')
+            {
+                return None;
+            }
+            let body = text.get(tag.len()..)?;
+            Some(body.find(tag).map_or(text.len(), |i| tag.len() + i + tag.len()))
+        }
+        _ => None,
+    }
+}
+
+fn tokenize_with(sql: &str, mode: LexMode) -> Vec<Tok<'_>> {
     let mut out = Vec::new();
     let mut at = 0usize;
+    let mut prev: Option<char> = None;
     while let Some(rest) = sql.get(at..) {
         let Some(c) = rest.chars().next() else { break };
         if c.is_whitespace() {
+            prev = Some(c);
             at += c.len_utf8();
             continue;
         }
-        if let Some(len) = quoted_span(rest) {
-            if !(rest.starts_with("--") || rest.starts_with("/*")) {
+        let span = match mode {
+            LexMode::Pg => quoted_span(rest),
+            LexMode::HashComments => quoted_span_mysql_mode(rest, prev, false),
+            LexMode::Mysql => quoted_span_mysql_mode(rest, prev, true),
+        };
+        if let Some(len) = span {
+            let is_comment = match mode {
+                LexMode::Pg => rest.starts_with("--") || rest.starts_with("/*"),
+                LexMode::HashComments | LexMode::Mysql => {
+                    rest.starts_with("--") || rest.starts_with("/*") || rest.starts_with('#')
+                }
+            };
+            if !is_comment {
                 out.push(Tok {
                     kind: Kind::Quoted,
                     text: rest.get(..len).unwrap_or(rest),
@@ -157,6 +240,7 @@ fn tokenize(sql: &str) -> Vec<Tok<'_>> {
                     end: at + len,
                 });
             }
+            prev = rest.get(..len).and_then(|s| s.chars().next_back());
             at += len;
             continue;
         }
@@ -171,6 +255,7 @@ fn tokenize(sql: &str) -> Vec<Tok<'_>> {
                 start: at,
                 end: at + len,
             });
+            prev = rest.get(..len).and_then(|s| s.chars().next_back());
             at += len;
             continue;
         }
@@ -180,9 +265,14 @@ fn tokenize(sql: &str) -> Vec<Tok<'_>> {
             start: at,
             end: at + c.len_utf8(),
         });
+        prev = Some(c);
         at += c.len_utf8();
     }
     out
+}
+
+fn tokenize(sql: &str) -> Vec<Tok<'_>> {
+    tokenize_with(sql, LexMode::Pg)
 }
 
 fn unsupported(what: &str) -> Error {
@@ -305,6 +395,10 @@ fn skip_leading_comments(text: &str) -> &str {
             rest = rest.find('\n').map_or("", |i| rest.get(i + 1..).unwrap_or(""));
         } else if rest.starts_with("/*") {
             rest = rest.find("*/").map_or("", |i| rest.get(i + 2..).unwrap_or(""));
+        } else if rest.starts_with('#')
+            && !matches!(rest.as_bytes().get(1), Some(b'>' | b'-'))
+        {
+            rest = rest.find('\n').map_or("", |i| rest.get(i + 1..).unwrap_or(""));
         } else {
             return rest;
         }
@@ -371,13 +465,14 @@ fn if_depth(toks: &[Tok<'_>], from: usize) -> i32 {
 }
 
 /// Is `piece` the start of a `CREATE TRIGGER` or MySQL `CREATE PROCEDURE/FUNCTION`
-/// with an inline compound body that a statement splitter cut at the first `;`?
-fn opens_inline_block(piece: &str) -> Option<Closer> {
+/// (or `CREATE EVENT` when `mysql == true`) with an inline compound body that
+/// a statement splitter cut at the first `;`?
+fn opens_inline_block_with(piece: &str, mysql: bool) -> Option<Closer> {
     let head = skip_leading_comments(piece);
     if !head.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("CREATE")) {
         return None;
     }
-    let toks = tokenize(head);
+    let toks = tokenize_with(head, if mysql { LexMode::Mysql } else { LexMode::Pg });
     if head.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"TRIGGER")) {
         if let Ok(Some(shape)) = create_trigger_shape(&toks) {
             if let Some(body) = shape.body {
@@ -393,12 +488,13 @@ fn opens_inline_block(piece: &str) -> Option<Closer> {
             }
         }
     }
-    // MySQL `CREATE [OR REPLACE] [DEFINER = ...] PROCEDURE | FUNCTION ... BEGIN ...` (no `AS`).
-    if (head.as_bytes().windows(9).any(|w| w.eq_ignore_ascii_case(b"PROCEDURE"))
-        || head.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"FUNCTION")))
-        && !toks.iter().any(|t| t.is_word("AS"))
-    {
-        if let Some(begin_idx) = toks.iter().position(|t| t.is_word("BEGIN")) {
+    // MySQL `CREATE [OR REPLACE] [DEFINER = ...] PROCEDURE | FUNCTION | EVENT ... BEGIN ...` (no `AS` before `BEGIN`).
+    if let Some(begin_idx) = toks.iter().position(|t| t.is_word("BEGIN")) {
+        let header = toks.get(..begin_idx).unwrap_or(&[]);
+        let is_proc_or_fn = header
+            .iter()
+            .any(|t| t.is_word("PROCEDURE") || t.is_word("FUNCTION") || (mysql && t.is_word("EVENT")));
+        if is_proc_or_fn && !header.iter().any(|t| t.is_word("AS")) {
             let depth = compound_begin_depth(&toks, begin_idx);
             return (depth > 0).then_some(Closer::CompoundBegin(depth));
         }
@@ -406,16 +502,15 @@ fn opens_inline_block(piece: &str) -> Option<Closer> {
     None
 }
 
-/// Put back together the `CREATE TRIGGER` / MySQL `CREATE PROCEDURE|FUNCTION`
-/// statements a statement splitter cut at the `;` inside their inline bodies.
-pub fn rejoin_inline_triggers(statements: Vec<String>) -> Vec<String> {
-    if statements.len() < 2 || !statements.iter().any(|s| opens_inline_block(s).is_some()) {
+fn rejoin_inline_triggers_with(statements: Vec<String>, mysql: bool) -> Vec<String> {
+    if statements.len() < 2 || !statements.iter().any(|s| opens_inline_block_with(s, mysql).is_some()) {
         return statements;
     }
+    let mode = if mysql { LexMode::Mysql } else { LexMode::Pg };
     let mut out = Vec::with_capacity(statements.len());
     let mut pieces = statements.into_iter();
     while let Some(statement) = pieces.next() {
-        let Some(closer) = opens_inline_block(&statement) else {
+        let Some(closer) = opens_inline_block_with(&statement, mysql) else {
             out.push(statement);
             continue;
         };
@@ -424,7 +519,7 @@ pub fn rejoin_inline_triggers(statements: Vec<String>) -> Vec<String> {
             Closer::CompoundBegin(d) | Closer::EndIf(d) => d,
         };
         for piece in pieces.by_ref() {
-            let piece_toks = tokenize(&piece);
+            let piece_toks = tokenize_with(&piece, mode);
             let closes = match closer {
                 Closer::CompoundBegin(_) => {
                     depth += compound_begin_depth(&piece_toks, 0);
@@ -444,6 +539,18 @@ pub fn rejoin_inline_triggers(statements: Vec<String>) -> Vec<String> {
         out.push(joined);
     }
     out
+}
+
+/// Put back together the `CREATE TRIGGER` / `CREATE PROCEDURE|FUNCTION`
+/// statements a statement splitter cut at the `;` inside their inline bodies.
+pub fn rejoin_inline_triggers(statements: Vec<String>) -> Vec<String> {
+    rejoin_inline_triggers_with(statements, false)
+}
+
+/// MySQL-aware variant of [`rejoin_inline_triggers`] handling `\'` / `\"`
+/// backslash escapes, `#` comments, `--` with `prev != '-'`, and `CREATE EVENT`.
+pub fn rejoin_inline_triggers_mysql(statements: Vec<String>) -> Vec<String> {
+    rejoin_inline_triggers_with(statements, true)
 }
 
 struct Shape {
@@ -643,6 +750,87 @@ fn create_trigger_shape(toks: &[Tok<'_>]) -> Result<Option<Shape>> {
     Ok(None)
 }
 
+fn strip_hash_comments(sql: &str, backslash_escapes: bool) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut at = 0usize;
+    let mut prev: Option<char> = None;
+    while let Some(rest) = sql.get(at..) {
+        let Some(c) = rest.chars().next() else { break };
+        if let Some(len) = quoted_span_mysql_mode(rest, prev, backslash_escapes) {
+            if rest.starts_with('#') {
+                // Keep trailing `\n` if present so adjacent tokens remain separated.
+                let slice = rest.get(..len).unwrap_or(rest);
+                if slice.ends_with('\n') {
+                    out.push('\n');
+                    prev = Some('\n');
+                } else {
+                    prev = Some(' ');
+                }
+            } else {
+                let slice = rest.get(..len).unwrap_or(rest);
+                out.push_str(slice);
+                prev = slice.chars().next_back();
+            }
+            at += len;
+            continue;
+        }
+        out.push(c);
+        prev = Some(c);
+        at += c.len_utf8();
+    }
+    out
+}
+
+fn normalize_mysql_string_escapes(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut at = 0usize;
+    let mut prev: Option<char> = None;
+    while let Some(rest) = sql.get(at..) {
+        let Some(c) = rest.chars().next() else { break };
+        if let Some(len) = quoted_span_mysql_mode(rest, prev, true) {
+            let slice = rest.get(..len).unwrap_or(rest);
+            if slice.starts_with('\'') {
+                let mut iter = slice.char_indices().peekable();
+                while let Some((idx, ch)) = iter.next() {
+                    if ch == '\\' {
+                        match iter.peek().map(|&(_, n)| n) {
+                            Some('\'') => {
+                                out.push_str("''");
+                                let _ = iter.next();
+                            }
+                            Some('\\') => {
+                                out.push('\\');
+                                let _ = iter.next();
+                            }
+                            _ => out.push('\\'),
+                        }
+                    } else {
+                        let _ = idx;
+                        out.push(ch);
+                    }
+                }
+            } else {
+                out.push_str(slice);
+            }
+            prev = slice.chars().next_back();
+            at += len;
+            continue;
+        }
+        out.push(c);
+        prev = Some(c);
+        at += c.len_utf8();
+    }
+    out
+}
+
+fn has_unclosed_single_quote(toks: &[Tok<'_>]) -> bool {
+    toks.iter().any(|t| {
+        t.kind == Kind::Quoted
+            && t.text.starts_with('\'')
+            && (t.text.len() < 2 || !t.text.ends_with('\''))
+    })
+}
+
 /// Rewrite the trigger statements described in the module documentation.
 pub(crate) fn preprocess(sql: &str) -> Result<Cow<'_, str>> {
     let head = sql.trim_start();
@@ -660,14 +848,51 @@ pub(crate) fn preprocess(sql: &str) -> Result<Cow<'_, str>> {
         }
         return Ok(Cow::Borrowed(sql));
     }
-    let toks = tokenize(sql);
+    let is_mysql_wire = crate::sql::params::sql_dialect_name() == "mysql";
+    let mut toks = tokenize_with(sql, if is_mysql_wire { LexMode::HashComments } else { LexMode::Pg });
     if toks.first().is_some_and(|t| t.is_word("ALTER")) {
         return Ok(alter(&toks)?.map_or(Cow::Borrowed(sql), Cow::Owned));
     }
     if toks.first().is_some_and(|t| t.is_word("DROP")) {
         return Ok(drop_without_table(sql, &toks).map_or(Cow::Borrowed(sql), Cow::Owned));
     }
-    let Some(shape) = create_trigger_shape(&toks)? else {
+    let mut shape_opt = create_trigger_shape(&toks)?;
+    let mut lex_mode = if is_mysql_wire { LexMode::HashComments } else { LexMode::Pg };
+    if !is_mysql_wire {
+        let is_pg_exec = shape_opt.as_ref().is_some_and(|s| s.execute.is_some());
+        if !is_pg_exec {
+            let hash_toks = tokenize_with(sql, LexMode::HashComments);
+            let hash_shape = create_trigger_shape(&hash_toks)?;
+            if let Some(hs) = hash_shape {
+                if hs.execute.is_none() && hs.body.is_some() {
+                    if hs.level.is_some() && has_unclosed_single_quote(&hash_toks) {
+                        let my_toks = tokenize_with(sql, LexMode::Mysql);
+                        if let Ok(Some(my_shape)) = create_trigger_shape(&my_toks) {
+                            if my_shape.execute.is_none() && my_shape.body.is_some() {
+                                toks = my_toks;
+                                shape_opt = Some(my_shape);
+                                lex_mode = LexMode::Mysql;
+                            }
+                        }
+                    } else {
+                        toks = hash_toks;
+                        shape_opt = Some(hs);
+                        lex_mode = LexMode::HashComments;
+                    }
+                }
+            } else {
+                let my_toks = tokenize_with(sql, LexMode::Mysql);
+                if let Ok(Some(my_shape)) = create_trigger_shape(&my_toks) {
+                    if my_shape.execute.is_none() && my_shape.body.is_some() && my_shape.level.is_some() {
+                        toks = my_toks;
+                        shape_opt = Some(my_shape);
+                        lex_mode = LexMode::Mysql;
+                    }
+                }
+            }
+        }
+    }
+    let Some(shape) = shape_opt else {
         return Ok(Cow::Borrowed(sql));
     };
     let text = |from: usize, to: usize| {
@@ -697,7 +922,16 @@ pub(crate) fn preprocess(sql: &str) -> Result<Cow<'_, str>> {
         head.push_str(sql.get(cursor..end).unwrap_or(""));
         head
     };
-    let when_source = shape.when.map(|(from, to)| text(from, to).trim().to_string());
+    let when_source = shape.when.map(|(from, to)| {
+        let raw_when = text(from, to).trim();
+        if lex_mode != LexMode::Pg && shape.execute.is_none() {
+            strip_hash_comments(raw_when, lex_mode == LexMode::Mysql)
+                .trim()
+                .to_string()
+        } else {
+            raw_when.to_string()
+        }
+    });
     if let Some(execute) = shape.execute {
         // EXECUTE FUNCTION|PROCEDURE name[.name] ( literal, … )
         let mut k = execute + 1;
@@ -773,18 +1007,31 @@ pub(crate) fn preprocess(sql: &str) -> Result<Cow<'_, str>> {
         return Ok(Cow::Borrowed(sql));
     };
     let source = text(body, usize::MAX).trim().trim_end_matches(';').trim().to_string();
-    let block = translate_inline_body(&source)?;
-    let dialect = if shape.level.is_none() || source.to_ascii_uppercase().contains("RAISE") {
-        "sqlite"
+    let is_sqlite = shape.level.is_none() || source.to_ascii_uppercase().contains("RAISE");
+    let body_mode = if is_sqlite {
+        LexMode::Pg
+    } else if lex_mode == LexMode::Pg {
+        LexMode::HashComments
     } else {
-        "mysql"
+        lex_mode
     };
+    let block = match translate_inline_body_with(&source, body_mode) {
+        Ok(b) => b,
+        Err(first_err) => {
+            if !is_mysql_wire && !is_sqlite && body_mode != LexMode::Mysql {
+                translate_inline_body_with(&source, LexMode::Mysql).map_err(|_| first_err)?
+            } else {
+                return Err(first_err);
+            }
+        }
+    };
+    let dialect = if is_sqlite { "sqlite" } else { "mysql" };
     let target = TriggerTarget {
         function: INLINE_TRIGGER_FUNCTION.to_string(),
         args: vec![dialect.to_string(), source, block],
         or_replace: shape.or_replace,
         if_not_exists: shape.if_not_exists.is_some(),
-        when: when_source,
+        when: when_source.clone(),
     };
     let header_end = toks
         .get(shape.after_table.saturating_sub(1))
@@ -794,7 +1041,7 @@ pub(crate) fn preprocess(sql: &str) -> Result<Cow<'_, str>> {
     out.push_str(shape.level.unwrap_or("ROW"));
     if let Some((from, to)) = shape.when {
         out.push_str(" WHEN (");
-        out.push_str(text(from, to).trim());
+        out.push_str(when_source.as_deref().unwrap_or_else(|| text(from, to).trim()));
         out.push(')');
     }
     out.push_str(" EXECUTE FUNCTION ");
@@ -911,14 +1158,21 @@ fn alter(toks: &[Tok<'_>]) -> Result<Option<String>> {
 }
 
 /// Split `text` at each top-level `;` (outside quotes and parentheses).
-fn split_statements(text: &str) -> Vec<&str> {
+fn split_statements_with(text: &str, mode: LexMode) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
     let mut at = 0usize;
+    let mut prev: Option<char> = None;
     while let Some(rest) = text.get(at..) {
         let Some(c) = rest.chars().next() else { break };
-        if let Some(len) = quoted_span(rest) {
+        let span = match mode {
+            LexMode::Pg => quoted_span(rest),
+            LexMode::HashComments => quoted_span_mysql_mode(rest, prev, false),
+            LexMode::Mysql => quoted_span_mysql_mode(rest, prev, true),
+        };
+        if let Some(len) = span {
+            prev = rest.get(..len).and_then(|s| s.chars().next_back());
             at += len;
             continue;
         }
@@ -931,6 +1185,7 @@ fn split_statements(text: &str) -> Vec<&str> {
             }
             _ => {}
         }
+        prev = Some(c);
         at += c.len_utf8();
     }
     out.push(text.get(start..).unwrap_or(""));
@@ -938,9 +1193,9 @@ fn split_statements(text: &str) -> Vec<&str> {
 }
 
 /// The byte offset of the first top-level occurrence of the word `word`.
-fn find_word(text: &str, word: &str) -> Option<usize> {
+fn find_word_with(text: &str, word: &str, mode: LexMode) -> Option<usize> {
     let mut depth = 0usize;
-    tokenize(text).into_iter().find_map(|t| {
+    tokenize_with(text, mode).into_iter().find_map(|t| {
         if t.is_punct('(') {
             depth += 1;
         } else if t.is_punct(')') {
@@ -950,8 +1205,8 @@ fn find_word(text: &str, word: &str) -> Option<usize> {
     })
 }
 
-fn leading_word(text: &str) -> String {
-    tokenize(text)
+fn leading_word_with(text: &str, mode: LexMode) -> String {
+    tokenize_with(text, mode)
         .first()
         .filter(|t| t.kind == Kind::Word)
         .map_or(String::new(), |t| t.text.to_uppercase())
@@ -968,8 +1223,29 @@ fn leading_word(text: &str) -> String {
 /// `WHERE` or `FROM … WHERE` that decides whether it applies. Everything else
 /// is refused here, at CREATE TRIGGER, by name.
 pub(crate) fn translate_inline_body(source: &str) -> Result<String> {
-    let body_trimmed = source.trim().trim_end_matches(';').trim();
-    let toks = tokenize(body_trimmed);
+    let mode = if crate::sql::params::sql_dialect_name() == "mysql" {
+        LexMode::HashComments
+    } else {
+        LexMode::Pg
+    };
+    translate_inline_body_with(source, mode)
+}
+
+fn translate_inline_body_with(source: &str, mode: LexMode) -> Result<String> {
+    let normalized;
+    let body_src = if mode == LexMode::Mysql {
+        normalized = normalize_mysql_string_escapes(source);
+        normalized.as_str()
+    } else {
+        source
+    };
+    let effective_mode = if mode == LexMode::Mysql {
+        LexMode::HashComments
+    } else {
+        mode
+    };
+    let body_trimmed = body_src.trim().trim_end_matches(';').trim();
+    let toks = tokenize_with(body_trimmed, effective_mode);
 
     // Check for `@user_var` references first so the existing refusal diagnostics
     // stay intact (`SET @n = 1` vs general `@var`).
@@ -1037,8 +1313,8 @@ pub(crate) fn translate_inline_body(source: &str) -> Result<String> {
         body = body.get(start..end.start).unwrap_or("");
     }
     let mut out = String::from("BEGIN\n");
-    for piece in split_statements(body) {
-        let translated = translate_piece(piece.trim())?;
+    for piece in split_statements_with(body, effective_mode) {
+        let translated = translate_piece_with(piece.trim(), effective_mode)?;
         if !translated.is_empty() {
             out.push_str(&translated);
             out.push_str(";\n");
@@ -1048,25 +1324,32 @@ pub(crate) fn translate_inline_body(source: &str) -> Result<String> {
     Ok(out)
 }
 
-fn translate_piece(piece: &str) -> Result<String> {
+fn translate_piece_with(raw_piece: &str, mode: LexMode) -> Result<String> {
+    let stripped;
+    let piece = if mode != LexMode::Pg {
+        stripped = strip_hash_comments(raw_piece, false);
+        stripped.trim()
+    } else {
+        raw_piece
+    };
     if piece.is_empty() {
         return Ok(String::new());
     }
-    let toks = tokenize(piece);
-    let word = leading_word(piece);
+    let toks = tokenize_with(piece, mode);
+    let word = leading_word_with(piece, mode);
     let after_first = toks.first().and_then(|t| piece.get(t.end..)).unwrap_or("").trim();
     match word.as_str() {
         "IF" | "ELSEIF" | "ELSIF" => {
-            let Some(then) = find_word(piece, "THEN") else {
+            let Some(then) = find_word_with(piece, "THEN", mode) else {
                 return Err(unsupported(&format!("{word} without THEN in a trigger body")));
             };
             let cond_start = toks.first().map_or(0, |t| t.end);
             let cond = piece.get(cond_start..then).unwrap_or("").trim();
             let rest = piece.get(then + 4..).unwrap_or("").trim();
             let keyword = if word == "IF" { "IF" } else { "ELSIF" };
-            Ok(format!("{keyword} {cond} THEN\n{}", translate_piece(rest)?))
+            Ok(format!("{keyword} {cond} THEN\n{}", translate_piece_with(rest, mode)?))
         }
-        "ELSE" => Ok(format!("ELSE\n{}", translate_piece(after_first)?)),
+        "ELSE" => Ok(format!("ELSE\n{}", translate_piece_with(after_first, mode)?)),
         "END" => {
             if toks.get(1).is_some_and(|t| t.is_word("IF")) && toks.len() == 2 {
                 // The piece before `END IF` ended with `;`, which the block needs.
@@ -1077,7 +1360,7 @@ fn translate_piece(piece: &str) -> Result<String> {
         }
         "SET" => {
             let mut assignments = Vec::new();
-            for item in split_commas(after_first) {
+            for item in split_commas_with(after_first, mode) {
                 let item = item.trim();
                 let is_new = item.get(..4).is_some_and(|h| h.eq_ignore_ascii_case("NEW."));
                 let Some((target, expr)) = item.split_once('=').filter(|_| is_new) else {
@@ -1116,7 +1399,7 @@ fn translate_piece(piece: &str) -> Result<String> {
                     return Err(unsupported(&format!("SIGNAL … {rest} in a trigger body")));
                 };
                 let mut message = None;
-                for item in split_commas(items) {
+                for item in split_commas_with(items, mode) {
                     match item.split_once('=') {
                         Some((name, expr)) if name.trim().eq_ignore_ascii_case("MESSAGE_TEXT") => {
                             message = Some(expr.trim().to_string());
@@ -1161,7 +1444,7 @@ fn translate_piece(piece: &str) -> Result<String> {
                 }
             };
             let rest = toks.get(close).and_then(|t| piece.get(t.end..)).unwrap_or("").trim();
-            let rest_word = leading_word(rest);
+            let rest_word = leading_word_with(rest, mode);
             if rest.is_empty() {
                 Ok(action)
             } else if rest_word == "WHERE" {
@@ -1199,11 +1482,11 @@ fn translate_piece(piece: &str) -> Result<String> {
 }
 
 /// Split at top-level commas.
-fn split_commas(text: &str) -> Vec<&str> {
+fn split_commas_with(text: &str, mode: LexMode) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
-    for tok in tokenize(text) {
+    for tok in tokenize_with(text, mode) {
         if tok.is_punct('(') {
             depth += 1;
         } else if tok.is_punct(')') {
@@ -1431,5 +1714,52 @@ mod tests {
             format!("CALL {TRIGGER_ADMIN_PROCEDURE}('enable', 't', 'Trg', '')")
         );
         assert!(preprocess("ALTER TABLE t ENABLE REPLICA TRIGGER g").is_err());
+    }
+
+    #[test]
+    fn c1_3_mysql_rejoin_and_preprocess_handles_escapes_hash_comments_and_events() {
+        let pieces = |list: &[&str]| list.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let proc_sq = rejoin_inline_triggers_mysql(pieces(&[
+            "CREATE PROCEDURE p_sq() BEGIN SELECT 'it\\'s; END;' AS s",
+            "SELECT 42 AS n",
+            "END",
+            "SELECT 1",
+        ]));
+        assert_eq!(proc_sq.len(), 2, "{proc_sq:?}");
+        assert!(proc_sq[0].contains("SELECT 42 AS n"), "{proc_sq:?}");
+
+        let proc_hash = rejoin_inline_triggers_mysql(pieces(&[
+            "CREATE PROCEDURE p_hash() BEGIN SELECT 1 AS a",
+            "# comment (END) 'quote\n SELECT 2 AS b",
+            "END",
+            "SELECT 9",
+        ]));
+        assert_eq!(proc_hash.len(), 2, "{proc_hash:?}");
+
+        let ev_joined = rejoin_inline_triggers_mysql(pieces(&[
+            "CREATE EVENT ev1 ON SCHEDULE EVERY 1 HOUR DO BEGIN SELECT 1",
+            "SELECT 2",
+            "END",
+        ]));
+        assert_eq!(ev_joined.len(), 1, "{ev_joined:?}");
+
+        let (_, target) = target_of(
+            "CREATE TRIGGER trg_hash BEFORE INSERT ON tbl FOR EACH ROW BEGIN # END 'quote; @var\n \
+             SET NEW.v = 'it\\'s; END;'; END # trailing",
+        );
+        assert_eq!(target.args[0], "mysql");
+        assert!(target.args[2].contains("'it''s; END;'"), "{:?}", target.args[2]);
+
+        let (_, simple) = target_of(
+            "CREATE TRIGGER trg_s BEFORE INSERT ON tbl FOR EACH ROW # comment\n SET NEW.a = 1; # tail",
+        );
+        assert_eq!(simple.args[2], "BEGIN\nNEW.a := 1;\nEND");
+
+        // PostgreSQL EXECUTE FUNCTION with `#` operator and `\'` in literal stays untouched.
+        let (pg_head, pg_target) = target_of(
+            "CREATE TRIGGER pg_t BEFORE INSERT ON tbl FOR EACH ROW WHEN (NEW.flags # 1 = 0) EXECUTE FUNCTION f('a\\')",
+        );
+        assert!(pg_head.contains("WHEN (NEW.flags # 1 = 0)"), "{pg_head}");
+        assert_eq!(pg_target.args, vec!["a\\"]);
     }
 }

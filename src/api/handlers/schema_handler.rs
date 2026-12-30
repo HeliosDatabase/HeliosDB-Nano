@@ -486,8 +486,21 @@ fn parse_col_def(col: &ColumnDef) -> ParsedCol {
     }
 }
 
+fn parse_ddl_checked(ddl: &str) -> crate::Result<Vec<Statement>> {
+    crate::sql::parser::check_sql_lexical_depth(ddl)?;
+    let stmts = crate::sql::stmt_depth::parse_sql(&PgDialect, ddl).map_err(|e| {
+        if matches!(e, sqlparser::parser::ParserError::RecursionLimitExceeded) {
+            crate::Error::sql_state("54001", e.to_string())
+        } else {
+            crate::Error::sql_parse(format!("Failed to parse SQL: {e}"))
+        }
+    })?;
+    crate::sql::parser::check_statements_expr_depth(&stmts)?;
+    Ok(stmts)
+}
+
 fn extract_tables_from_ddl(ddl: &str) -> std::result::Result<BTreeMap<String, ParsedTable>, String> {
-    let stmts = crate::sql::stmt_depth::parse_sql(&PgDialect, ddl).map_err(|e| e.to_string())?;
+    let stmts = parse_ddl_checked(ddl).map_err(|e| e.to_string())?;
     let mut tables = BTreeMap::new();
     for stmt in stmts {
         if let Statement::CreateTable(ct) = stmt {
@@ -547,13 +560,13 @@ pub async fn validate_schema(
         }));
     }
 
-    let stmts = match crate::sql::stmt_depth::parse_sql(&PgDialect, trimmed) {
+    let stmts = match parse_ddl_checked(trimmed) {
         Ok(s) => s,
         Err(err) => {
             return Ok(Json(SchemaValidationResponse {
                 valid: false,
                 errors: vec![ValidationError {
-                    code: "42601".to_string(),
+                    code: err.raised_sqlstate().unwrap_or("42601").to_string(),
                     message: err.to_string(),
                     location: None,
                 }],

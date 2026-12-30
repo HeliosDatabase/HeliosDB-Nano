@@ -510,6 +510,16 @@ pub(super) fn handle_create_index(executor: &Executor, plan: &LogicalPlan) -> Re
                         &mut ddl,
                     )?;
                     ddl.commit()?.wait_replicated();
+                    if let Err(e) = crate::storage::catalog::build_gin_index_for_definition(
+                        storage,
+                        name,
+                        table_name,
+                        column_name,
+                        Some(idx_type.as_str()),
+                        options,
+                    ) {
+                        tracing::warn!("GIN index backfill for '{}' failed: {}", name, e);
+                    }
                 } else if family == Some(IndexFamily::Vector) {
                     // Check if index already exists
                     let vector_indexes = storage.vector_indexes();
@@ -1089,6 +1099,7 @@ pub(super) fn handle_drop_tables(
         ddl.on_commit_engine(move |storage| {
             for table in &tables {
                 storage.predicate_pushdown().remove_table(table);
+                storage.gin_indexes().drop_table_indexes(table);
             }
         });
     }

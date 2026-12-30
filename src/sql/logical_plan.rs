@@ -2790,640 +2790,910 @@ impl LogicalPlan {
     }
 
     pub fn schema(&self) -> Arc<Schema> {
-        let mut cur = self;
-        loop {
-            match cur {
-                LogicalPlan::Filter { input, .. }
-                | LogicalPlan::ViewAsOwner { input, .. }
-                | LogicalPlan::Sort { input, .. }
-                | LogicalPlan::Limit { input, .. }
-                | LogicalPlan::LockRows { input, .. } => cur = input,
-                LogicalPlan::Union { left, .. }
-                | LogicalPlan::Intersect { left, .. }
-                | LogicalPlan::Except { left, .. } => cur = left,
-                LogicalPlan::With { query, .. } => cur = query,
-                _ => break,
+        self.schema_iterative()
+    }
+
+    #[inline(never)]
+    fn table_function_schema(
+        function_name: &str,
+        args: &[LogicalExpr],
+        alias: &Option<String>,
+        column_alias: &Option<String>,
+    ) -> Arc<Schema> {
+        let decoded = crate::sql::procedural::srf::decode_column_alias(column_alias);
+        let src = alias.clone().unwrap_or_else(|| function_name.to_string());
+        if function_name == "__hdb_json_table" || function_name == "json_table" {
+            let mut schema = crate::sql::json_sql_std::json_table_schema_from_logical_args(args, alias.as_deref())
+                .unwrap_or_else(|_| Schema { columns: vec![] });
+            if decoded.with_ordinality {
+                crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
+            }
+            return Arc::new(schema);
+        }
+        if let Some(mut schema) = crate::sql::procedural::srf::show_routine_schema(function_name, alias.as_deref()) {
+            if decoded.with_ordinality {
+                crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
+            }
+            return Arc::new(schema);
+        }
+        if let Some(mut schema) = crate::sql::branch_diff_functions::schema(function_name, alias.as_deref()) {
+            if decoded.with_ordinality {
+                crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
+            }
+            return Arc::new(schema);
+        }
+        if let Some(mut schema) = crate::sql::hybrid_search_fn::schema(function_name, alias.as_deref()) {
+            if decoded.with_ordinality {
+                crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
+            }
+            return Arc::new(schema);
+        }
+        if let Some(mut schema) = crate::sql::graph_functions::schema(function_name, alias.as_deref()) {
+            if decoded.with_ordinality {
+                crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
+            }
+            return Arc::new(schema);
+        }
+        if let Some(mut schema) = crate::sql::index_recommender::srf_schema(function_name, alias.as_deref()) {
+            if decoded.with_ordinality {
+                crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
+            }
+            return Arc::new(schema);
+        }
+        if matches!(
+            function_name,
+            "json_each" | "json_each_text" | "jsonb_each" | "jsonb_each_text"
+        ) {
+            let val_type = match function_name {
+                "json_each" => DataType::Json,
+                "jsonb_each" => DataType::Jsonb,
+                _ => DataType::Text,
+            };
+            let mut schema = Schema {
+                columns: vec![
+                    crate::Column::new("key", DataType::Text).with_source_table(&src),
+                    crate::Column::new("value", val_type).with_source_table(&src),
+                ],
+            };
+            if decoded.with_ordinality {
+                crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
+            }
+            return Arc::new(schema);
+        }
+        if !matches!(
+            function_name,
+            "generate_series"
+                | "unnest"
+                | "pg_listening_channels"
+                | "jsonb_path_query"
+                | "pg_partition_tree"
+                | "pg_partition_ancestors"
+        ) {
+            if let Some(schema) =
+                crate::sql::procedural::srf::user_table_function_schema(function_name, alias.as_deref(), &decoded)
+            {
+                return Arc::new(schema);
             }
         }
-        match cur {
-            LogicalPlan::Scan { schema, projection, .. } => {
-                if let Some(indices) = projection {
-                    let columns: Vec<_> = indices.iter().filter_map(|&i| schema.columns.get(i).cloned()).collect();
-                    Arc::new(Schema { columns })
-                } else {
-                    schema.clone()
-                }
-            }
-            LogicalPlan::FilteredScan { schema, projection, .. } => {
-                if let Some(indices) = projection {
-                    let columns: Vec<_> = indices.iter().filter_map(|&i| schema.columns.get(i).cloned()).collect();
-                    Arc::new(Schema { columns })
-                } else {
-                    schema.clone()
-                }
-            }
-            LogicalPlan::Filter { input, .. } | LogicalPlan::ViewAsOwner { input, .. } => input.schema(),
-            LogicalPlan::Project {
-                input,
-                exprs,
-                aliases,
-                source_alias,
-                ..
-            } => {
-                use crate::sql::type_inference::TypeInference;
-                let input_schema = input.schema();
-                let columns = aliases
-                    .iter()
-                    .zip(exprs.iter())
-                    .map(|(alias, expr)| {
-                        // Use the new to_column method for complete type + nullability inference
-                        let column = expr.to_column(alias.clone(), &input_schema);
-                        match source_alias {
-                            // GH#29: a derived table / expanded view is known
-                            // by its alias at runtime (`SourceAliasOperator`
-                            // stamps the executor's schema the same way).
-                            Some(alias) => column.with_source_table(alias.clone()),
-                            None => column,
-                        }
-                    })
-                    .collect();
-                Arc::new(Schema { columns })
-            }
-            LogicalPlan::Aggregate {
-                input,
-                group_by,
-                aggr_exprs,
-                ..
-            } => {
-                use crate::sql::type_inference::TypeInference;
-                let input_schema = input.schema();
-                let mut columns = Vec::new();
-
-                // Add GROUP BY columns with complete type and nullability inference
-                for (i, expr) in group_by.iter().enumerate() {
-                    columns.push(expr.to_column(format!("group_{}", i), &input_schema));
-                }
-
-                // Add aggregate columns with complete type and nullability inference
-                for (i, expr) in aggr_exprs.iter().enumerate() {
-                    columns.push(expr.to_column(format!("agg_{}", i), &input_schema));
-                }
-
-                Arc::new(Schema { columns })
-            }
-            LogicalPlan::Sort { input, .. } => input.schema(),
-            LogicalPlan::Limit { input, .. } => input.schema(),
-            LogicalPlan::LockRows { input, .. } => input.schema(),
-            // Set operations use left schema (both sides must have compatible schemas)
-            LogicalPlan::Union { left, .. } => left.schema(),
-            LogicalPlan::Intersect { left, .. } => left.schema(),
-            LogicalPlan::Except { left, .. } => left.schema(),
-            LogicalPlan::Join { left, right, .. } => {
-                // Combine schemas from left and right
-                let mut columns = left.schema().columns.clone();
-                columns.extend(right.schema().columns.clone());
-                Arc::new(Schema { columns })
-            }
-            LogicalPlan::Insert { .. } | LogicalPlan::InsertSelect { .. } => {
-                // Insert doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::CreateTable { .. } => Arc::new(Schema { columns: vec![] }),
-            // CTAS is DDL: the statement itself produces a command tag, not a
-            // result set. The source query's schema — which becomes the new
-            // table's shape — is read from `query` at execution time.
-            LogicalPlan::CreateTableAs { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::DropTable { .. } | LogicalPlan::DropTableCascade { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::DropMulti { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::Truncate { .. } | LogicalPlan::TruncateTables { .. } => {
-                // Truncate doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::Update { .. } => {
-                // Update doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::Delete { .. } => {
-                // Delete doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::CreateIndex { .. } => {
-                // CreateIndex doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::CreateSequence { .. } | LogicalPlan::AlterSequence(_) | LogicalPlan::DropSequence { .. } => {
-                // CREATE / ALTER / DROP SEQUENCE are DDL — no output schema.
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::CreateExtension { .. }
-            | LogicalPlan::DropExtension { .. }
-            | LogicalPlan::CreateDatabase { .. }
-            | LogicalPlan::DropDatabase { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::AlterColumnStorage { .. } => {
-                // AlterColumnStorage doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::AlterTableAddColumn { .. } => {
-                // ALTER TABLE ADD COLUMN doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::AlterTableDropColumn { .. } => {
-                // ALTER TABLE DROP COLUMN doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::AlterTableRenameColumn { .. } => {
-                // ALTER TABLE RENAME COLUMN doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::AlterTableAlterColumnNullability { .. } | LogicalPlan::AlterTableAlterColumn { .. } => {
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::AlterTableRename { .. } => {
-                // ALTER TABLE RENAME doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::AlterTableSetSchema { .. } => {
-                // ALTER TABLE … SET SCHEMA doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::AlterTableAddForeignKey { .. }
-            | LogicalPlan::AlterTableAlterConstraintEnforcement { .. }
-            | LogicalPlan::AlterTableDropConstraint { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::AlterTableMulti { .. } => {
-                // ALTER TABLE with multiple operations doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::CreateBranch { .. } => {
-                // CreateBranch doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::DropBranch { .. }
-            | LogicalPlan::AlterBranch { .. }
-            | LogicalPlan::ResetBranch { .. } => {
-                // DropBranch / AlterBranch / ResetBranch don't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::MergeBranch { .. } => {
-                // MergeBranch doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::UseBranch { .. } => {
-                // UseBranch doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::ShowBranches => {
-                // ShowBranches returns a table with branch metadata + live/HWM storage telemetry
-                use crate::DataType;
-                let col = |name: &str, data_type: DataType, nullable: bool| crate::Column {
-                    name: name.to_string(),
-                    data_type,
-                    nullable,
+        if function_name == "pg_partition_tree" {
+            let src = alias.clone();
+            let mk = |name: &str, data_type: DataType, nullable: bool| crate::Column {
+                name: name.to_string(),
+                data_type,
+                nullable,
+                primary_key: false,
+                source_table: src.clone(),
+                source_table_name: None,
+                default_expr: None,
+                unique: false,
+                storage_mode: Default::default(),
+            };
+            return Arc::new(Schema {
+                columns: vec![
+                    mk("relid", DataType::Int4, false),
+                    mk("parentrelid", DataType::Int4, true),
+                    mk("isleaf", DataType::Boolean, false),
+                    mk("level", DataType::Int4, false),
+                ],
+            });
+        }
+        if function_name == "pg_partition_ancestors" {
+            return Arc::new(Schema {
+                columns: vec![crate::Column {
+                    name: "relid".to_string(),
+                    data_type: DataType::Int4,
+                    nullable: false,
                     primary_key: false,
-                    source_table: None,
+                    source_table: alias.clone(),
                     source_table_name: None,
                     default_expr: None,
                     unique: false,
                     storage_mode: Default::default(),
-                };
-                Arc::new(Schema {
-                    columns: vec![
-                        col("branch_name", DataType::Text, false),
-                        col("branch_id", DataType::Int8, false),
-                        col("parent_branch", DataType::Text, true),
-                        col("created_at", DataType::Timestamp, true),
-                        col("state", DataType::Text, false),
-                        col("branch_mode", DataType::Text, false),
-                        col("storage_status", DataType::Text, false),
-                        col("live_bytes", DataType::Int8, false),
-                        col("delta_bytes", DataType::Int8, true),
-                        col("hwm_bytes", DataType::Int8, false),
-                        col("modified_rows", DataType::Int8, true),
-                    ],
-                })
-            }
-            LogicalPlan::CreateMaterializedView { .. } => {
-                // CreateMaterializedView doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::RefreshMaterializedView { .. } => {
-                // RefreshMaterializedView doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::DropMaterializedView { .. } => {
-                // DropMaterializedView doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::AlterMaterializedView { .. } => {
-                // AlterMaterializedView doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::SystemView { .. } => {
-                // Retired variant (see its declaration): it has no output.
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::TableFunction {
-                function_name,
-                args,
-                alias,
-                column_alias,
-            } => {
-                let decoded = crate::sql::procedural::srf::decode_column_alias(column_alias);
-                let src = alias.clone().unwrap_or_else(|| function_name.clone());
-                if function_name == "__hdb_json_table" || function_name == "json_table" {
-                    let mut schema =
-                        crate::sql::json_sql_std::json_table_schema_from_logical_args(args, alias.as_deref())
-                            .unwrap_or_else(|_| Schema { columns: vec![] });
-                    if decoded.with_ordinality {
-                        crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
-                    }
-                    return Arc::new(schema);
-                }
-                if let Some(mut schema) =
-                    crate::sql::procedural::srf::show_routine_schema(function_name, alias.as_deref())
-                {
-                    if decoded.with_ordinality {
-                        crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
-                    }
-                    return Arc::new(schema);
-                }
-                if let Some(mut schema) = crate::sql::branch_diff_functions::schema(function_name, alias.as_deref()) {
-                    if decoded.with_ordinality {
-                        crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
-                    }
-                    return Arc::new(schema);
-                }
-                if let Some(mut schema) = crate::sql::hybrid_search_fn::schema(function_name, alias.as_deref()) {
-                    if decoded.with_ordinality {
-                        crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
-                    }
-                    return Arc::new(schema);
-                }
-                if let Some(mut schema) = crate::sql::graph_functions::schema(function_name, alias.as_deref()) {
-                    if decoded.with_ordinality {
-                        crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
-                    }
-                    return Arc::new(schema);
-                }
-                if matches!(
-                    function_name.as_str(),
-                    "json_each" | "json_each_text" | "jsonb_each" | "jsonb_each_text"
-                ) {
-                    use crate::DataType;
-                    let val_type = match function_name.as_str() {
-                        "json_each" => DataType::Json,
-                        "jsonb_each" => DataType::Jsonb,
-                        _ => DataType::Text,
-                    };
-                    let mut schema = Schema {
-                        columns: vec![
-                            crate::Column::new("key", DataType::Text).with_source_table(&src),
-                            crate::Column::new("value", val_type).with_source_table(&src),
-                        ],
-                    };
-                    if decoded.with_ordinality {
-                        crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
-                    }
-                    return Arc::new(schema);
-                }
-                if !matches!(
-                    function_name.as_str(),
-                    "generate_series"
-                        | "unnest"
-                        | "pg_listening_channels"
-                        | "jsonb_path_query"
-                        | "pg_partition_tree"
-                        | "pg_partition_ancestors"
-                ) {
-                    if let Some(schema) = crate::sql::procedural::srf::user_table_function_schema(
-                        function_name,
-                        alias.as_deref(),
-                        &decoded,
-                    ) {
-                        return Arc::new(schema);
-                    }
-                }
-                // Built-in single-column table functions
-                use crate::DataType;
-                if function_name == "pg_partition_tree" {
-                    let src = alias.clone();
-                    let schema = Schema {
-                        columns: vec![
-                            crate::Column {
-                                name: "relid".to_string(),
-                                data_type: DataType::Int4,
-                                nullable: false,
-                                primary_key: false,
-                                source_table: src.clone(),
-                                source_table_name: None,
-                                default_expr: None,
-                                unique: false,
-                                storage_mode: Default::default(),
-                            },
-                            crate::Column {
-                                name: "parentrelid".to_string(),
-                                data_type: DataType::Int4,
-                                nullable: true,
-                                primary_key: false,
-                                source_table: src.clone(),
-                                source_table_name: None,
-                                default_expr: None,
-                                unique: false,
-                                storage_mode: Default::default(),
-                            },
-                            crate::Column {
-                                name: "isleaf".to_string(),
-                                data_type: DataType::Boolean,
-                                nullable: false,
-                                primary_key: false,
-                                source_table: src.clone(),
-                                source_table_name: None,
-                                default_expr: None,
-                                unique: false,
-                                storage_mode: Default::default(),
-                            },
-                            crate::Column {
-                                name: "level".to_string(),
-                                data_type: DataType::Int4,
-                                nullable: false,
-                                primary_key: false,
-                                source_table: src,
-                                source_table_name: None,
-                                default_expr: None,
-                                unique: false,
-                                storage_mode: Default::default(),
-                            },
-                        ],
-                    };
-                    return Arc::new(schema);
-                }
-                if function_name == "pg_partition_ancestors" {
-                    let schema = Schema {
-                        columns: vec![crate::Column {
-                            name: "relid".to_string(),
-                            data_type: DataType::Int4,
-                            nullable: false,
-                            primary_key: false,
-                            source_table: alias.clone(),
-                            source_table_name: None,
-                            default_expr: None,
-                            unique: false,
-                            storage_mode: Default::default(),
-                        }],
-                    };
-                    return Arc::new(schema);
-                }
-                if function_name == "pg_input_error_info" {
-                    let schema = Schema {
-                        columns: vec![
-                            crate::Column {
-                                name: "message".to_string(),
-                                data_type: DataType::Text,
-                                nullable: true,
-                                primary_key: false,
-                                source_table: alias.clone(),
-                                source_table_name: None,
-                                default_expr: None,
-                                unique: false,
-                                storage_mode: Default::default(),
-                            },
-                            crate::Column {
-                                name: "detail".to_string(),
-                                data_type: DataType::Text,
-                                nullable: true,
-                                primary_key: false,
-                                source_table: alias.clone(),
-                                source_table_name: None,
-                                default_expr: None,
-                                unique: false,
-                                storage_mode: Default::default(),
-                            },
-                            crate::Column {
-                                name: "hint".to_string(),
-                                data_type: DataType::Text,
-                                nullable: true,
-                                primary_key: false,
-                                source_table: alias.clone(),
-                                source_table_name: None,
-                                default_expr: None,
-                                unique: false,
-                                storage_mode: Default::default(),
-                            },
-                            crate::Column {
-                                name: "sql_error_code".to_string(),
-                                data_type: DataType::Text,
-                                nullable: true,
-                                primary_key: false,
-                                source_table: alias.clone(),
-                                source_table_name: None,
-                                default_expr: None,
-                                unique: false,
-                                storage_mode: Default::default(),
-                            },
-                        ],
-                    };
-                    return Arc::new(schema);
-                }
-                let default_col_name = match function_name.as_str() {
-                    "generate_series" => "generate_series",
-                    "unnest" => "unnest",
-                    "jsonb_path_query" => "jsonb_path_query",
-                    _ => function_name.as_str(),
-                };
-                let dt = if function_name == "pg_listening_channels" {
-                    DataType::Text
-                } else if function_name == "jsonb_path_query" {
-                    DataType::Jsonb
-                } else if function_name == "generate_series"
-                    && args
-                        .first()
-                        .and_then(|e| e.infer_type(&Schema { columns: vec![] }).ok())
-                        .is_some_and(|t| matches!(t, DataType::Date | DataType::Timestamp | DataType::Timestamptz))
-                {
-                    DataType::Timestamp
-                } else {
-                    DataType::Int8
-                };
-                let col_name = decoded
-                    .single_alias
-                    .or_else(|| alias.clone())
-                    .unwrap_or_else(|| default_col_name.to_string());
-                let mut schema = Schema {
-                    columns: vec![crate::Column {
-                        name: col_name,
-                        data_type: dt,
-                        nullable: function_name == "jsonb_path_query",
-                        primary_key: false,
-                        source_table: alias.clone(),
-                        source_table_name: None,
-                        default_expr: None,
-                        unique: false,
-                        storage_mode: Default::default(),
-                    }],
-                };
-                if decoded.with_ordinality {
-                    crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
-                }
-                Arc::new(schema)
-            }
-            LogicalPlan::With { query, .. } => {
-                // With clause returns the schema of the inner query
-                query.schema()
-            }
-            LogicalPlan::CreateTrigger { .. } => {
-                // CreateTrigger doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::DropTrigger { .. } => {
-                // DropTrigger doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::Explain { .. } => {
-                // EXPLAIN returns a single text column with the query plan
-                use crate::DataType;
-                Arc::new(Schema {
-                    columns: vec![crate::Column {
-                        name: "QUERY PLAN".to_string(),
-                        data_type: DataType::Text,
-                        nullable: false,
-                        primary_key: false,
-                        source_table: None,
-                        source_table_name: None,
-                        default_expr: None,
-                        unique: false,
-                        storage_mode: Default::default(),
-                    }],
-                })
-            }
-            // Transaction control - no output schema
-            LogicalPlan::StartTransaction => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::Commit => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::Rollback => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::Savepoint { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::ReleaseSavepoint { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::RollbackToSavepoint { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::SetConstraints { .. } => Arc::new(Schema { columns: vec![] }),
-            // Prepared statements - no output schema for DDL
-            LogicalPlan::Prepare { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::Execute { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::Deallocate { .. } => Arc::new(Schema { columns: vec![] }),
-            // Procedural statements - no output schema for DDL
-            LogicalPlan::CreateFunction { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::CreateProcedure { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::DropFunction { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::DropProcedure { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::Call { name, .. } => {
-                Arc::new(crate::sql::procedural::srf::procedure_out_schema(name))
-            }
-            // The RETURNING shape needs the catalog: `merge_returning_schema`.
-            LogicalPlan::MergeInto { .. } => Arc::new(Schema { columns: vec![] }),
-            LogicalPlan::Do { .. } => Arc::new(Schema { columns: vec![] }),
-            // DualScan - empty schema (single row, no columns)
-            // Used as input for SELECT without FROM, expressions are evaluated in Project
-            LogicalPlan::DualScan => Arc::new(Schema { columns: vec![] }),
+                }],
+            });
+        }
+        if function_name == "pg_input_error_info" {
+            let mk = |name: &str| crate::Column {
+                name: name.to_string(),
+                data_type: DataType::Text,
+                nullable: true,
+                primary_key: false,
+                source_table: alias.clone(),
+                source_table_name: None,
+                default_expr: None,
+                unique: false,
+                storage_mode: Default::default(),
+            };
+            return Arc::new(Schema {
+                columns: vec![mk("message"), mk("detail"), mk("hint"), mk("sql_error_code")],
+            });
+        }
+        let default_col_name = function_name;
+        let dt = if function_name == "pg_listening_channels" {
+            DataType::Text
+        } else if function_name == "jsonb_path_query" {
+            DataType::Jsonb
+        } else if function_name == "generate_series"
+            && args
+                .first()
+                .and_then(|e| e.infer_type(&Schema { columns: vec![] }).ok())
+                .is_some_and(|t| matches!(t, DataType::Date | DataType::Timestamp | DataType::Timestamptz))
+        {
+            DataType::Timestamp
+        } else {
+            DataType::Int8
+        };
+        let col_name = decoded
+            .single_alias
+            .or_else(|| alias.clone())
+            .unwrap_or_else(|| default_col_name.to_string());
+        let mut schema = Schema {
+            columns: vec![crate::Column {
+                name: col_name,
+                data_type: dt,
+                nullable: function_name == "jsonb_path_query",
+                primary_key: false,
+                source_table: alias.clone(),
+                source_table_name: None,
+                default_expr: None,
+                unique: false,
+                storage_mode: Default::default(),
+            }],
+        };
+        if decoded.with_ordinality {
+            crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
+        }
+        Arc::new(schema)
+    }
 
-            // Regular Views
-            LogicalPlan::CreateView { .. } => {
-                // CreateView doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
-            LogicalPlan::DropView { .. } => {
-                // DropView doesn't have output schema
-                Arc::new(Schema { columns: vec![] })
-            }
+    #[inline(never)]
+    fn show_branches_schema() -> Arc<Schema> {
+        let col = |name: &str, data_type: DataType, nullable: bool| crate::Column {
+            name: name.to_string(),
+            data_type,
+            nullable,
+            primary_key: false,
+            source_table: None,
+            source_table_name: None,
+            default_expr: None,
+            unique: false,
+            storage_mode: Default::default(),
+        };
+        Arc::new(Schema {
+            columns: vec![
+                col("branch_name", DataType::Text, false),
+                col("branch_id", DataType::Int8, false),
+                col("parent_branch", DataType::Text, true),
+                col("created_at", DataType::Timestamp, true),
+                col("state", DataType::Text, false),
+                col("branch_mode", DataType::Text, false),
+                col("storage_status", DataType::Text, false),
+                col("live_bytes", DataType::Int8, false),
+                col("delta_bytes", DataType::Int8, true),
+                col("hwm_bytes", DataType::Int8, false),
+                col("modified_rows", DataType::Int8, true),
+            ],
+        })
+    }
 
-            // HA Operations
-            #[cfg(feature = "ha-tier1")]
-            LogicalPlan::Switchover { .. } => {
-                // Returns status message
-                Arc::new(Schema {
-                    columns: vec![Column::new("result", DataType::Text)],
-                })
-            }
-            #[cfg(feature = "ha-tier1")]
-            LogicalPlan::SwitchoverCheck { .. } => {
-                // Returns check results
-                Arc::new(Schema {
-                    columns: vec![
-                        Column::new("can_proceed", DataType::Boolean),
-                        Column::new("target_healthy", DataType::Boolean),
-                        Column::new("target_lsn", DataType::Int8),
-                        Column::new("primary_lsn", DataType::Int8),
-                        Column::new("lag_bytes", DataType::Int8),
-                        Column::new("warnings", DataType::Text),
-                        Column::new("blockers", DataType::Text),
-                    ],
-                })
-            }
-            #[cfg(feature = "ha-tier1")]
-            LogicalPlan::ClusterStatus => {
-                // Returns cluster status table
-                Arc::new(Schema {
-                    columns: vec![
-                        Column::new("node_id", DataType::Text),
-                        Column::new("role", DataType::Text),
-                        Column::new("address", DataType::Text),
-                        Column::new("is_healthy", DataType::Boolean),
-                        Column::new("lsn", DataType::Int8),
-                        Column::new("lag_ms", DataType::Int8),
-                        Column::new("priority", DataType::Int4),
-                    ],
-                })
-            }
-            #[cfg(feature = "ha-tier1")]
-            LogicalPlan::SetNodeAlias { .. } => {
-                // Returns confirmation message
-                Arc::new(Schema {
-                    columns: vec![Column::new("result", DataType::Text)],
-                })
-            }
-            #[cfg(feature = "ha-tier1")]
-            LogicalPlan::ShowTopology => {
-                // Returns detailed topology table
-                Arc::new(Schema {
-                    columns: vec![
-                        Column::new("node_id", DataType::Text),
-                        Column::new("alias", DataType::Text),
-                        Column::new("role", DataType::Text),
-                        Column::new("client_addr", DataType::Text),
-                        Column::new("replication_addr", DataType::Text),
-                        Column::new("healthy", DataType::Boolean),
-                        Column::new("health_msg", DataType::Text),
-                        Column::new("last_seen_secs", DataType::Int8),
-                        Column::new("lsn", DataType::Int8),
-                        Column::new("lag_ms", DataType::Int8),
-                        Column::new("priority", DataType::Int4),
-                        Column::new("weight", DataType::Int4),
-                    ],
-                })
-            }
-            LogicalPlan::CreateEnumType { .. }
-            | LogicalPlan::DropEnumType { .. }
-            | LogicalPlan::PgUtilityDdl(_)
-            | LogicalPlan::CreateSchema { .. }
-            | LogicalPlan::DropSchema { .. }
-            | LogicalPlan::DropRole { .. }
-            // Role / ACL DDL: no output rows. `GRANT`/`REVOKE` write a catalog
-            // record and report a command tag; they never return a result set.
-            | LogicalPlan::CreateRole { .. }
-            | LogicalPlan::AlterRole { .. }
-            | LogicalPlan::GrantPrivileges { .. }
-            | LogicalPlan::RevokePrivileges { .. }
-            | LogicalPlan::AccessControl(_)
-            // DROP INDEX returns no rows, exactly like DROP TABLE.
-            | LogicalPlan::DropIndex { .. }
-            // ALTER TABLE … ADD [CONSTRAINT] UNIQUE / PRIMARY KEY / CHECK:
-            // DDL, no output rows (sprinter 885ffe24eab6 for the latter two).
-            | LogicalPlan::AlterTableAddUnique { .. }
-            | LogicalPlan::AlterTableAddPrimaryKey { .. }
-            | LogicalPlan::AlterTableAddCheck { .. }
-            | LogicalPlan::Notification(_)
-            | LogicalPlan::RowSecurity(_)
-            | LogicalPlan::CopyFile { .. }
-            | LogicalPlan::Noop => {
-                // KanttBan #20 (v3.31.0): DDL — no output rows.
-                Arc::new(Schema { columns: vec![] })
+    #[inline(never)]
+    fn explain_schema() -> Arc<Schema> {
+        Arc::new(Schema {
+            columns: vec![crate::Column {
+                name: "QUERY PLAN".to_string(),
+                data_type: DataType::Text,
+                nullable: false,
+                primary_key: false,
+                source_table: None,
+                source_table_name: None,
+                default_expr: None,
+                unique: false,
+                storage_mode: Default::default(),
+            }],
+        })
+    }
+
+    #[cfg(feature = "ha-tier1")]
+    #[inline(never)]
+    fn ha_schema(plan: &LogicalPlan) -> Arc<Schema> {
+        match plan {
+            LogicalPlan::Switchover { .. } | LogicalPlan::SetNodeAlias { .. } => Arc::new(Schema {
+                columns: vec![Column::new("result", DataType::Text)],
+            }),
+            LogicalPlan::SwitchoverCheck { .. } => Arc::new(Schema {
+                columns: vec![
+                    Column::new("can_proceed", DataType::Boolean),
+                    Column::new("target_healthy", DataType::Boolean),
+                    Column::new("target_lsn", DataType::Int8),
+                    Column::new("primary_lsn", DataType::Int8),
+                    Column::new("lag_bytes", DataType::Int8),
+                    Column::new("warnings", DataType::Text),
+                    Column::new("blockers", DataType::Text),
+                ],
+            }),
+            LogicalPlan::ClusterStatus => Arc::new(Schema {
+                columns: vec![
+                    Column::new("node_id", DataType::Text),
+                    Column::new("role", DataType::Text),
+                    Column::new("address", DataType::Text),
+                    Column::new("is_healthy", DataType::Boolean),
+                    Column::new("lsn", DataType::Int8),
+                    Column::new("lag_ms", DataType::Int8),
+                    Column::new("priority", DataType::Int4),
+                ],
+            }),
+            LogicalPlan::ShowTopology => Arc::new(Schema {
+                columns: vec![
+                    Column::new("node_id", DataType::Text),
+                    Column::new("alias", DataType::Text),
+                    Column::new("role", DataType::Text),
+                    Column::new("client_addr", DataType::Text),
+                    Column::new("replication_addr", DataType::Text),
+                    Column::new("healthy", DataType::Boolean),
+                    Column::new("health_msg", DataType::Text),
+                    Column::new("last_seen_secs", DataType::Int8),
+                    Column::new("lsn", DataType::Int8),
+                    Column::new("lag_ms", DataType::Int8),
+                    Column::new("priority", DataType::Int4),
+                    Column::new("weight", DataType::Int4),
+                ],
+            }),
+            _ => Arc::new(Schema { columns: vec![] }),
+        }
+    }
+
+    #[inline(never)]
+    fn build_project_schema(
+        input_schema: &Schema,
+        exprs: &[LogicalExpr],
+        aliases: &[String],
+        source_alias: &Option<String>,
+    ) -> Arc<Schema> {
+        use crate::sql::type_inference::TypeInference;
+        let columns = aliases
+            .iter()
+            .zip(exprs.iter())
+            .map(|(alias, expr)| {
+                let column = expr.to_column(alias.clone(), input_schema);
+                match source_alias {
+                    Some(alias) => column.with_source_table(alias.clone()),
+                    None => column,
+                }
+            })
+            .collect();
+        Arc::new(Schema { columns })
+    }
+
+    #[inline(never)]
+    fn build_aggregate_schema(
+        input_schema: &Schema,
+        group_by: &[LogicalExpr],
+        aggr_exprs: &[LogicalExpr],
+    ) -> Arc<Schema> {
+        use crate::sql::type_inference::TypeInference;
+        let mut columns = Vec::new();
+        for (i, expr) in group_by.iter().enumerate() {
+            columns.push(expr.to_column(format!("group_{}", i), input_schema));
+        }
+        for (i, expr) in aggr_exprs.iter().enumerate() {
+            columns.push(expr.to_column(format!("agg_{}", i), input_schema));
+        }
+        Arc::new(Schema { columns })
+    }
+
+    #[inline(never)]
+    fn schema_iterative(&self) -> Arc<Schema> {
+        enum Step<'a> {
+            Visit(&'a LogicalPlan),
+            Project {
+                exprs: &'a [LogicalExpr],
+                aliases: &'a [String],
+                source_alias: &'a Option<String>,
+            },
+            Aggregate {
+                group_by: &'a [LogicalExpr],
+                aggr_exprs: &'a [LogicalExpr],
+            },
+            Join,
+        }
+
+        let mut work = vec![Step::Visit(self)];
+        let mut out: Vec<Arc<Schema>> = Vec::new();
+
+        while let Some(step) = work.pop() {
+            match step {
+                Step::Visit(mut cur) => loop {
+                    match cur {
+                        LogicalPlan::Scan { schema, projection, .. }
+                        | LogicalPlan::FilteredScan { schema, projection, .. } => {
+                            if let Some(indices) = projection {
+                                let columns: Vec<_> =
+                                    indices.iter().filter_map(|&i| schema.columns.get(i).cloned()).collect();
+                                out.push(Arc::new(Schema { columns }));
+                            } else {
+                                out.push(schema.clone());
+                            }
+                            break;
+                        }
+                        LogicalPlan::Filter { input, .. }
+                        | LogicalPlan::ViewAsOwner { input, .. }
+                        | LogicalPlan::Sort { input, .. }
+                        | LogicalPlan::Limit { input, .. }
+                        | LogicalPlan::LockRows { input, .. } => {
+                            cur = input;
+                        }
+                        LogicalPlan::Union { left, .. }
+                        | LogicalPlan::Intersect { left, .. }
+                        | LogicalPlan::Except { left, .. } => {
+                            cur = left;
+                        }
+                        LogicalPlan::With { query, .. } => {
+                            cur = query;
+                        }
+                        LogicalPlan::Project {
+                            input,
+                            exprs,
+                            aliases,
+                            source_alias,
+                            ..
+                        } => {
+                            work.push(Step::Project {
+                                exprs,
+                                aliases,
+                                source_alias,
+                            });
+                            cur = input;
+                        }
+                        LogicalPlan::Aggregate {
+                            input,
+                            group_by,
+                            aggr_exprs,
+                            ..
+                        } => {
+                            work.push(Step::Aggregate { group_by, aggr_exprs });
+                            cur = input;
+                        }
+                        LogicalPlan::Join { left, right, .. } => {
+                            work.push(Step::Join);
+                            work.push(Step::Visit(right));
+                            cur = left;
+                        }
+                        LogicalPlan::TableFunction {
+                            function_name,
+                            args,
+                            alias,
+                            column_alias,
+                        } => {
+                            out.push(Self::table_function_schema(function_name, args, alias, column_alias));
+                            break;
+                        }
+                        LogicalPlan::ShowBranches => {
+                            out.push(Self::show_branches_schema());
+                            break;
+                        }
+                        LogicalPlan::Explain { .. } => {
+                            out.push(Self::explain_schema());
+                            break;
+                        }
+                        LogicalPlan::Call { name, .. } => {
+                            out.push(Arc::new(crate::sql::procedural::srf::procedure_out_schema(name)));
+                            break;
+                        }
+                        #[cfg(feature = "ha-tier1")]
+                        LogicalPlan::Switchover { .. }
+                        | LogicalPlan::SwitchoverCheck { .. }
+                        | LogicalPlan::ClusterStatus
+                        | LogicalPlan::SetNodeAlias { .. }
+                        | LogicalPlan::ShowTopology => {
+                            out.push(Self::ha_schema(cur));
+                            break;
+                        }
+                        _ => {
+                            out.push(Arc::new(Schema { columns: vec![] }));
+                            break;
+                        }
+                    }
+                },
+                Step::Project {
+                    exprs,
+                    aliases,
+                    source_alias,
+                } => {
+                    if let Some(input_schema) = out.pop() {
+                        out.push(Self::build_project_schema(&input_schema, exprs, aliases, source_alias));
+                    }
+                }
+                Step::Aggregate { group_by, aggr_exprs } => {
+                    if let Some(input_schema) = out.pop() {
+                        out.push(Self::build_aggregate_schema(&input_schema, group_by, aggr_exprs));
+                    }
+                }
+                Step::Join => {
+                    if let (Some(right_schema), Some(left_schema)) = (out.pop(), out.pop()) {
+                        let mut columns =
+                            Vec::with_capacity(left_schema.columns.len() + right_schema.columns.len());
+                        columns.extend(left_schema.columns.iter().cloned());
+                        columns.extend(right_schema.columns.iter().cloned());
+                        out.push(Arc::new(Schema { columns }));
+                    }
+                }
             }
         }
+
+        out.pop().unwrap_or_else(|| Arc::new(Schema { columns: vec![] }))
+    }
+}
+
+/// Wrapper for an owned [`LogicalPlan`] that drops deeply nested plans and
+/// expressions iteratively on a heap work stack rather than recursing down the
+/// call stack.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SafeLogicalPlan(pub Option<LogicalPlan>);
+
+impl SafeLogicalPlan {
+    /// Wrap an owned `LogicalPlan` for iterative drop.
+    pub fn new(plan: LogicalPlan) -> Self {
+        Self(Some(plan))
+    }
+
+    /// Unwrap the inner `LogicalPlan` without running the iterative dropper.
+    pub fn into_inner(mut self) -> LogicalPlan {
+        self.0.take().unwrap_or(LogicalPlan::DualScan)
+    }
+
+    /// Take ownership of the inner `LogicalPlan`, leaving `None`.
+    pub fn take(&mut self) -> Option<LogicalPlan> {
+        self.0.take()
+    }
+}
+
+impl std::ops::Deref for SafeLogicalPlan {
+    type Target = LogicalPlan;
+
+    fn deref(&self) -> &Self::Target {
+        static DUAL_SCAN: LogicalPlan = LogicalPlan::DualScan;
+        self.0.as_ref().unwrap_or(&DUAL_SCAN)
+    }
+}
+
+impl Drop for SafeLogicalPlan {
+    fn drop(&mut self) {
+        if let Some(ref mut plan) = self.0 {
+            iterative_drop_logical_plan(plan);
+        }
+    }
+}
+
+fn push_returning_exprs(returning: Option<Vec<ReturningItem>>, expr_stack: &mut Vec<LogicalExpr>) {
+    if let Some(items) = returning {
+        for item in items {
+            if let ReturningItem::Expression { expr, .. } = item {
+                expr_stack.push(expr);
+            }
+        }
+    }
+}
+
+fn push_on_conflict_exprs(on_conflict: Option<OnConflictAction>, expr_stack: &mut Vec<LogicalExpr>) {
+    if let Some(OnConflictAction::DoUpdate {
+        assignments,
+        selection,
+        ..
+    }) = on_conflict
+    {
+        for (_, expr) in assignments {
+            expr_stack.push(expr);
+        }
+        if let Some(sel) = selection {
+            expr_stack.push(sel);
+        }
+    }
+}
+
+fn push_as_of_expr(as_of: AsOfClause, expr_stack: &mut Vec<LogicalExpr>) {
+    let mut stack = vec![as_of];
+    while let Some(clause) = stack.pop() {
+        match clause {
+            AsOfClause::TimestampExpr(e) => expr_stack.push(*e),
+            AsOfClause::VersionsBetween { start, end } => {
+                stack.push(*start);
+                stack.push(*end);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn drain_logical_work(mut plan_stack: Vec<LogicalPlan>, mut expr_stack: Vec<LogicalExpr>) {
+    while !plan_stack.is_empty() || !expr_stack.is_empty() {
+        while let Some(node) = plan_stack.pop() {
+            match node {
+                LogicalPlan::Scan { as_of, .. } => {
+                    if let Some(a) = as_of {
+                        push_as_of_expr(a, &mut expr_stack);
+                    }
+                }
+                LogicalPlan::CreateBranch { as_of, .. } => {
+                    push_as_of_expr(as_of, &mut expr_stack);
+                }
+                LogicalPlan::DropTable { .. }
+                | LogicalPlan::Truncate { .. }
+                | LogicalPlan::CreateIndex { .. }
+                | LogicalPlan::CreateSequence { .. }
+                | LogicalPlan::AlterSequence(_)
+                | LogicalPlan::DropSequence { .. }
+                | LogicalPlan::CreateEnumType { .. }
+                | LogicalPlan::DropEnumType { .. }
+                | LogicalPlan::PgUtilityDdl(_)
+                | LogicalPlan::CreateSchema { .. }
+                | LogicalPlan::DropSchema { .. }
+                | LogicalPlan::CreateExtension { .. }
+                | LogicalPlan::CreateDatabase { .. }
+                | LogicalPlan::DropDatabase { .. }
+                | LogicalPlan::DropExtension { .. }
+                | LogicalPlan::AlterColumnStorage { .. }
+                | LogicalPlan::AlterTableDropColumn { .. }
+                | LogicalPlan::AlterTableRenameColumn { .. }
+                | LogicalPlan::AlterTableAlterColumnNullability { .. }
+                | LogicalPlan::AlterTableRename { .. }
+                | LogicalPlan::AlterTableSetSchema { .. }
+                | LogicalPlan::AlterTableAddForeignKey { .. }
+                | LogicalPlan::AlterTableAlterConstraintEnforcement { .. }
+                | LogicalPlan::AlterTableDropConstraint { .. }
+                | LogicalPlan::DropBranch { .. }
+                | LogicalPlan::AlterBranch { .. }
+                | LogicalPlan::ResetBranch { .. }
+                | LogicalPlan::MergeBranch { .. }
+                | LogicalPlan::UseBranch { .. }
+                | LogicalPlan::ShowBranches
+                | LogicalPlan::RefreshMaterializedView { .. }
+                | LogicalPlan::DropMaterializedView { .. }
+                | LogicalPlan::AlterMaterializedView { .. }
+                | LogicalPlan::CreateView { .. }
+                | LogicalPlan::DropView { .. }
+                | LogicalPlan::DropTrigger { .. }
+                | LogicalPlan::StartTransaction
+                | LogicalPlan::Commit
+                | LogicalPlan::Rollback
+                | LogicalPlan::Savepoint { .. }
+                | LogicalPlan::ReleaseSavepoint { .. }
+                | LogicalPlan::RollbackToSavepoint { .. }
+                | LogicalPlan::Deallocate { .. }
+                | LogicalPlan::SetConstraints { .. }
+                | LogicalPlan::DropFunction { .. }
+                | LogicalPlan::DropProcedure { .. }
+                | LogicalPlan::DualScan
+                | LogicalPlan::Noop
+                | LogicalPlan::DropRole { .. }
+                | LogicalPlan::CreateRole { .. }
+                | LogicalPlan::AlterRole { .. }
+                | LogicalPlan::GrantPrivileges { .. }
+                | LogicalPlan::RevokePrivileges { .. }
+                | LogicalPlan::DropIndex { .. }
+                | LogicalPlan::AlterTableAddUnique { .. }
+                | LogicalPlan::AlterTableAddPrimaryKey { .. }
+                | LogicalPlan::DropTableCascade { .. }
+                | LogicalPlan::Notification(_)
+                | LogicalPlan::RowSecurity(_)
+                | LogicalPlan::AccessControl(_)
+                | LogicalPlan::MergeInto { .. }
+                | LogicalPlan::Do { .. }
+                | LogicalPlan::TruncateTables { .. } => {}
+                #[cfg(feature = "ha-tier1")]
+                LogicalPlan::Switchover { .. }
+                | LogicalPlan::SwitchoverCheck { .. }
+                | LogicalPlan::ClusterStatus
+                | LogicalPlan::SetNodeAlias { .. }
+                | LogicalPlan::ShowTopology => {}
+                LogicalPlan::FilteredScan { predicate, as_of, .. } => {
+                    if let Some(p) = predicate {
+                        expr_stack.push(p);
+                    }
+                    if let Some(a) = as_of {
+                        push_as_of_expr(a, &mut expr_stack);
+                    }
+                }
+                LogicalPlan::Filter { input, predicate } => {
+                    plan_stack.push(*input);
+                    expr_stack.push(predicate);
+                }
+                LogicalPlan::Project {
+                    input,
+                    exprs,
+                    distinct_on,
+                    ..
+                } => {
+                    plan_stack.push(*input);
+                    expr_stack.extend(exprs);
+                    if let Some(don) = distinct_on {
+                        expr_stack.extend(don);
+                    }
+                }
+                LogicalPlan::Aggregate {
+                    input,
+                    group_by,
+                    aggr_exprs,
+                    having,
+                } => {
+                    plan_stack.push(*input);
+                    expr_stack.extend(group_by);
+                    expr_stack.extend(aggr_exprs);
+                    if let Some(h) = having {
+                        expr_stack.push(h);
+                    }
+                }
+                LogicalPlan::Join { left, right, on, .. } => {
+                    plan_stack.push(*left);
+                    plan_stack.push(*right);
+                    if let Some(e) = on {
+                        expr_stack.push(e);
+                    }
+                }
+                LogicalPlan::Sort { input, exprs, .. } => {
+                    plan_stack.push(*input);
+                    expr_stack.extend(exprs);
+                }
+                LogicalPlan::Limit { input, .. } => {
+                    plan_stack.push(*input);
+                }
+                LogicalPlan::Union { left, right, .. }
+                | LogicalPlan::Intersect { left, right, .. }
+                | LogicalPlan::Except { left, right, .. } => {
+                    plan_stack.push(*left);
+                    plan_stack.push(*right);
+                }
+                LogicalPlan::Insert {
+                    values,
+                    returning,
+                    on_conflict,
+                    ..
+                } => {
+                    for row in values {
+                        expr_stack.extend(row);
+                    }
+                    push_returning_exprs(returning, &mut expr_stack);
+                    push_on_conflict_exprs(on_conflict, &mut expr_stack);
+                }
+                LogicalPlan::InsertSelect {
+                    source,
+                    returning,
+                    on_conflict,
+                    ..
+                } => {
+                    plan_stack.push(*source);
+                    push_returning_exprs(returning, &mut expr_stack);
+                    push_on_conflict_exprs(on_conflict, &mut expr_stack);
+                }
+                LogicalPlan::CreateTable {
+                    columns, constraints, ..
+                } => {
+                    for col in columns {
+                        if let Some(def) = col.default {
+                            expr_stack.push(def);
+                        }
+                    }
+                    for c in constraints {
+                        if let TableConstraint::Check { expression, .. } = c {
+                            expr_stack.push(expression);
+                        }
+                    }
+                }
+                LogicalPlan::DropMulti { drops } => {
+                    plan_stack.extend(drops);
+                }
+                LogicalPlan::Update {
+                    assignments,
+                    selection,
+                    returning,
+                    ..
+                } => {
+                    for (_, expr) in assignments {
+                        expr_stack.push(expr);
+                    }
+                    if let Some(sel) = selection {
+                        expr_stack.push(sel);
+                    }
+                    push_returning_exprs(returning, &mut expr_stack);
+                }
+                LogicalPlan::Delete {
+                    selection, returning, ..
+                } => {
+                    if let Some(sel) = selection {
+                        expr_stack.push(sel);
+                    }
+                    push_returning_exprs(returning, &mut expr_stack);
+                }
+                LogicalPlan::AlterTableAddColumn { column_def, .. } => {
+                    if let Some(def) = column_def.default {
+                        expr_stack.push(def);
+                    }
+                }
+                LogicalPlan::AlterTableMulti { operations } => {
+                    plan_stack.extend(operations);
+                }
+                LogicalPlan::CreateMaterializedView { query, .. } => {
+                    plan_stack.push(*query);
+                }
+                LogicalPlan::SystemView { args, .. } | LogicalPlan::TableFunction { args, .. } => {
+                    expr_stack.extend(args);
+                }
+                LogicalPlan::With { ctes, query, .. } => {
+                    for (_, cte_plan, _) in ctes {
+                        plan_stack.push(*cte_plan);
+                    }
+                    plan_stack.push(*query);
+                }
+                LogicalPlan::CreateTrigger {
+                    when_condition, body, ..
+                } => {
+                    if let Some(w) = when_condition {
+                        expr_stack.push(*w);
+                    }
+                    plan_stack.extend(body);
+                }
+                LogicalPlan::Explain { input, .. } => {
+                    plan_stack.push(*input);
+                }
+                LogicalPlan::Prepare { statement, .. } => {
+                    plan_stack.push(*statement);
+                }
+                LogicalPlan::Execute { parameters, .. } => {
+                    expr_stack.extend(parameters);
+                }
+                LogicalPlan::CreateFunction { params, .. } | LogicalPlan::CreateProcedure { params, .. } => {
+                    for param in params {
+                        if let Some(def) = param.default {
+                            expr_stack.push(def);
+                        }
+                    }
+                }
+                LogicalPlan::Call { args, .. } => {
+                    expr_stack.extend(args);
+                }
+                LogicalPlan::CreateTableAs { query, .. } => {
+                    plan_stack.push(*query);
+                }
+                LogicalPlan::AlterTableAddCheck { expression, .. } => {
+                    expr_stack.push(expression);
+                }
+                LogicalPlan::ViewAsOwner { input, .. } => {
+                    plan_stack.push(*input);
+                }
+                LogicalPlan::AlterTableAlterColumn { action, .. } => match action {
+                    AlterColumnAction::SetDefault(e) => expr_stack.push(*e),
+                    AlterColumnAction::SetDataType { using: Some(e), .. } => expr_stack.push(*e),
+                    AlterColumnAction::DropDefault
+                    | AlterColumnAction::SetDataType { using: None, .. }
+                    | AlterColumnAction::AddIdentity
+                    | AlterColumnAction::DropIdentity { .. }
+                    | AlterColumnAction::SetStatistics(_) => {}
+                },
+                LogicalPlan::LockRows { input, .. } => {
+                    plan_stack.push(*input);
+                }
+                LogicalPlan::CopyFile { query, .. } => {
+                    if let Some(q) = query {
+                        plan_stack.push(*q);
+                    }
+                }
+            }
+        }
+
+        while let Some(expr) = expr_stack.pop() {
+            match expr {
+                LogicalExpr::Column { .. }
+                | LogicalExpr::Literal(_)
+                | LogicalExpr::DefaultValue
+                | LogicalExpr::Wildcard
+                | LogicalExpr::Parameter { .. }
+                | LogicalExpr::NewRow { .. }
+                | LogicalExpr::OldRow { .. }
+                | LogicalExpr::BoundColumn { .. } => {}
+                LogicalExpr::BinaryExpr { left, right, .. } => {
+                    expr_stack.push(*left);
+                    expr_stack.push(*right);
+                }
+                LogicalExpr::UnaryExpr { expr, .. }
+                | LogicalExpr::Cast { expr, .. }
+                | LogicalExpr::IsNull { expr, .. }
+                | LogicalExpr::InSet { expr, .. } => {
+                    expr_stack.push(*expr);
+                }
+                LogicalExpr::AggregateFunction { args, .. } | LogicalExpr::ScalarFunction { args, .. } => {
+                    expr_stack.extend(args);
+                }
+                LogicalExpr::Case {
+                    expr,
+                    when_then,
+                    else_result,
+                } => {
+                    if let Some(e) = expr {
+                        expr_stack.push(*e);
+                    }
+                    for (w, t) in when_then {
+                        expr_stack.push(w);
+                        expr_stack.push(t);
+                    }
+                    if let Some(e) = else_result {
+                        expr_stack.push(*e);
+                    }
+                }
+                LogicalExpr::Between { expr, low, high, .. } => {
+                    expr_stack.push(*expr);
+                    expr_stack.push(*low);
+                    expr_stack.push(*high);
+                }
+                LogicalExpr::InList { expr, list, .. } => {
+                    expr_stack.push(*expr);
+                    expr_stack.extend(list);
+                }
+                LogicalExpr::ScalarSubquery { subquery } | LogicalExpr::Exists { subquery, .. } => {
+                    plan_stack.push(*subquery);
+                }
+                LogicalExpr::InSubquery { expr, subquery, .. } => {
+                    expr_stack.push(*expr);
+                    plan_stack.push(*subquery);
+                }
+                LogicalExpr::ArraySubscript { array, index } => {
+                    expr_stack.push(*array);
+                    expr_stack.push(*index);
+                }
+                LogicalExpr::Tuple { items } => {
+                    expr_stack.extend(items);
+                }
+                LogicalExpr::WindowFunction {
+                    args,
+                    partition_by,
+                    order_by,
+                    ..
+                } => {
+                    expr_stack.extend(args);
+                    expr_stack.extend(partition_by);
+                    for (e, _) in order_by {
+                        expr_stack.push(e);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Iteratively drop a [`LogicalPlan`] tree without recursive stack frames.
+pub fn iterative_drop_logical_plan(plan: &mut LogicalPlan) {
+    let root = std::mem::replace(plan, LogicalPlan::DualScan);
+    drain_logical_work(vec![root], Vec::new());
+}
+
+/// Iteratively drop a [`LogicalExpr`] tree without recursive stack frames.
+pub fn iterative_drop_logical_expr(expr: &mut LogicalExpr) {
+    let root = std::mem::replace(expr, LogicalExpr::DefaultValue);
+    drain_logical_work(Vec::new(), vec![root]);
+}
+
+/// Iteratively drop a `Vec<LogicalExpr>` without recursive stack frames.
+pub fn iterative_drop_logical_exprs(exprs: Vec<LogicalExpr>) {
+    if !exprs.is_empty() {
+        drain_logical_work(Vec::new(), exprs);
     }
 }
 

@@ -2039,3 +2039,66 @@ mod uds_auth {
         );
     }
 }
+
+#[test]
+fn d5_sql_created_login_role_authenticates_over_http_basic_in_real_daemon() {
+    let daemon = spawn(
+        &["--auth", "scram-sha-256", "--password", PASSWORD],
+        free_port(),
+        free_port(),
+        false,
+    );
+    let pg_auth = basic("postgres", PASSWORD);
+
+    for sql in [
+        "CREATE TABLE d5_items (id INT PRIMARY KEY)",
+        "INSERT INTO d5_items VALUES (42)",
+        "CREATE ROLE app_user WITH LOGIN PASSWORD 'role-secret'",
+        "GRANT SELECT ON d5_items TO app_user",
+        "CREATE ROLE locked_user WITH NOLOGIN PASSWORD 'role-secret'",
+    ] {
+        let resp = body_of(
+            &daemon,
+            "POST",
+            "/v1/branches/main/execute",
+            Some(&pg_auth),
+            Some(&serde_json::json!({ "sql": sql }).to_string()),
+        );
+        assert_eq!(
+            resp.status,
+            200,
+            "setup `{sql}` failed: {} {}",
+            resp.body,
+            daemon.diagnostics()
+        );
+    }
+
+    let query_body = r#"{"sql":"SELECT id FROM d5_items"}"#;
+    let ok = body_of(
+        &daemon,
+        "POST",
+        "/v1/branches/main/query",
+        Some(&basic("app_user", "role-secret")),
+        Some(query_body),
+    );
+    assert_eq!(ok.status, 200, "app_user Basic auth failed: {} {}", ok.body, daemon.diagnostics());
+    assert_eq!(ok.json()["rows"][0]["id"], 42, "{}", daemon.diagnostics());
+
+    let wrong_pw = status_of(
+        &daemon,
+        "POST",
+        "/v1/branches/main/query",
+        Some(&basic("app_user", "wrong-secret")),
+        Some(query_body),
+    );
+    assert_eq!(wrong_pw, 401, "wrong password must be 401{}", daemon.diagnostics());
+
+    let nologin = status_of(
+        &daemon,
+        "POST",
+        "/v1/branches/main/query",
+        Some(&basic("locked_user", "role-secret")),
+        Some(query_body),
+    );
+    assert_eq!(nologin, 401, "NOLOGIN role must be 401{}", daemon.diagnostics());
+}

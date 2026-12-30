@@ -17,6 +17,7 @@ use super::DUMP_MAGIC_NUMBER;
 use crate::crypto::BackupKeyring;
 use crate::{Error, Result};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -107,6 +108,12 @@ pub(crate) fn decrypt_to_temp(path: &Path, secret: &DumpEncryptionSecret) -> Res
 }
 
 fn verify_unsealed_dump_file(path: &Path) -> Result<DumpLayout> {
+    verify_unsealed_dump_file_with_ordinals(path).map(|(layout, _)| layout)
+}
+
+/// Verify an already-unsealed dump file and return both its `DumpLayout` and the
+/// ordinal (`0..`) of the latest `TABL` section for each table name.
+pub(crate) fn verify_unsealed_dump_file_with_ordinals(path: &Path) -> Result<(DumpLayout, HashMap<String, usize>)> {
     let file_len = std::fs::metadata(path)
         .map_err(|e| refused(format!("cannot read {}: {}", path.display(), e)))?
         .len();
@@ -141,13 +148,16 @@ fn verify_unsealed_dump_file(path: &Path) -> Result<DumpLayout> {
     } else {
         false
     };
-    let (version, tables, manifest_verified) = walk_and_verify_manifest(path, file_len)?;
-    Ok(DumpLayout {
-        version,
-        tables,
-        checksum_verified: checksum_verified || manifest_verified,
-        manifest_verified,
-    })
+    let (version, tables, manifest_verified, latest_table_ordinal) = walk_and_verify_manifest(path, file_len)?;
+    Ok((
+        DumpLayout {
+            version,
+            tables,
+            checksum_verified: checksum_verified || manifest_verified,
+            manifest_verified,
+        },
+        latest_table_ordinal,
+    ))
 }
 
 fn read_header(path: &Path) -> Option<DumpMetadata> {
@@ -306,7 +316,7 @@ pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
 
 /// Compute a `DumpManifest` over an already-written unsealed dump file right before `MANI`/`ENDD`.
 pub(crate) fn compute_manifest_for_prefix(path: &Path, end_pos: u64) -> Result<DumpManifest> {
-    let (_, _, computed, total_sha256) = walk_sections_raw(path, end_pos, true)?;
+    let (_, _, computed, total_sha256, _) = walk_sections_raw(path, end_pos, true)?;
     Ok(DumpManifest {
         algorithm: "SHA-256".to_string(),
         sections: computed,
@@ -314,18 +324,18 @@ pub(crate) fn compute_manifest_for_prefix(path: &Path, end_pos: u64) -> Result<D
     })
 }
 
-fn walk_and_verify_manifest(path: &Path, len: u64) -> Result<(u32, Vec<String>, bool)> {
-    let (version, tables, _, _) = walk_sections_raw(path, len, false)?;
+fn walk_and_verify_manifest(path: &Path, len: u64) -> Result<(u32, Vec<String>, bool, HashMap<String, usize>)> {
+    let (version, tables, _, _, latest_table_ordinal) = walk_sections_raw(path, len, false)?;
     // Check if `MANI` was verified inside `walk_sections_raw` (for v4 full dumps).
     let manifest_verified = version >= 4 && read_header(path).is_some_and(|h| h.dump_type == DumpType::Full);
-    Ok((version, tables, manifest_verified))
+    Ok((version, tables, manifest_verified, latest_table_ordinal))
 }
 
 fn walk_sections_raw(
     path: &Path,
     len: u64,
     building_manifest: bool,
-) -> Result<(u32, Vec<String>, Vec<DumpSectionDigest>, String)> {
+) -> Result<(u32, Vec<String>, Vec<DumpSectionDigest>, String, HashMap<String, usize>)> {
     let file = File::open(path).map_err(|e| refused(format!("cannot open {}: {}", path.display(), e)))?;
     let mut w = Walker {
         reader: BufReader::with_capacity(256 * 1024, file),
@@ -348,6 +358,8 @@ fn walk_sections_raw(
     w.total_hasher = Sha256::new();
 
     let mut tables: Vec<String> = Vec::new();
+    let mut latest_table_ordinal: HashMap<String, usize> = HashMap::new();
+    let mut tabl_count: usize = 0;
     let mut digests: Vec<DumpSectionDigest> = Vec::new();
     let mut recorded_manifest: Option<DumpManifest> = None;
     let mut incremental = false;
@@ -429,6 +441,8 @@ fn walk_sections_raw(
                 digests.push(w.finish_section("OBJS", "extended objects section".to_string(), section_start));
             }
             b"TABL" => {
+                let ordinal = tabl_count;
+                tabl_count += 1;
                 w.begin_section(&marker);
                 let name_len = w.read_u32("table section name")?;
                 if u64::from(name_len) > w.len - w.pos {
@@ -456,6 +470,7 @@ fn walk_sections_raw(
                     w.hash_bytes(u64::from(batch), &section)?;
                 }
                 digests.push(w.finish_section("TABL", section, section_start));
+                latest_table_ordinal.insert(name.clone(), ordinal);
                 if !tables.contains(&name) {
                     tables.push(name);
                 }
@@ -474,5 +489,5 @@ fn walk_sections_raw(
         return Err(refused("missing SHA-256 manifest section (MANI) in v4 dump"));
     }
     let total_sha256 = hex_sha256(w.total_hasher.finalize().as_slice());
-    Ok((version, tables, digests, total_sha256))
+    Ok((version, tables, digests, total_sha256, latest_table_ordinal))
 }

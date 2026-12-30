@@ -84,8 +84,75 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Snapshot container format version.
-pub const INDEX_SNAPSHOT_FORMAT_VERSION: u32 = 1;
+/// Snapshot container format version (v2 adds WAL/redo sequence + CRC32C framing).
+pub const INDEX_SNAPSHOT_FORMAT_VERSION: u32 = 2;
+
+/// Fixed-header magic for `SnapshotMarkerV2` (`idxsnapv:` / `vecsnapv:`).
+pub const SNAPSHOT_MARKER_V2_MAGIC: [u8; 4] = *b"ISNV";
+/// Encoded byte length of `SnapshotMarkerV2`.
+pub const SNAPSHOT_MARKER_V2_LEN: usize = 44;
+
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+
+const fn crc32c_entry(byte: u32) -> u32 {
+    let mut crc = byte;
+    let mut bit = 0;
+    while bit < 8 {
+        if (crc & 1) != 0 {
+            crc = (crc >> 1) ^ CRC32C_POLY;
+        } else {
+            crc >>= 1;
+        }
+        bit += 1;
+    }
+    crc
+}
+
+macro_rules! crc32c_table_256 {
+    ($($base:expr),* $(,)?) => {
+        [
+            crc32c_entry(0), crc32c_entry(1), crc32c_entry(2), crc32c_entry(3),
+            crc32c_entry(4), crc32c_entry(5), crc32c_entry(6), crc32c_entry(7),
+            crc32c_entry(8), crc32c_entry(9), crc32c_entry(10), crc32c_entry(11),
+            crc32c_entry(12), crc32c_entry(13), crc32c_entry(14), crc32c_entry(15),
+            $(
+                crc32c_entry($base),
+                crc32c_entry($base + 1),
+                crc32c_entry($base + 2),
+                crc32c_entry($base + 3),
+                crc32c_entry($base + 4),
+                crc32c_entry($base + 5),
+                crc32c_entry($base + 6),
+                crc32c_entry($base + 7),
+                crc32c_entry($base + 8),
+                crc32c_entry($base + 9),
+                crc32c_entry($base + 10),
+                crc32c_entry($base + 11),
+                crc32c_entry($base + 12),
+                crc32c_entry($base + 13),
+                crc32c_entry($base + 14),
+                crc32c_entry($base + 15)
+            ),*
+        ]
+    };
+}
+
+const fn build_crc32c_table() -> [u32; 256] {
+    crc32c_table_256!(16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240)
+}
+
+static CRC32C_TABLE: [u32; 256] = build_crc32c_table();
+
+/// Pure-Rust Castagnoli CRC32C checksum (RFC 3720 / iSCSI polynomial `0x82F63B78`).
+#[inline]
+pub fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32C_TABLE.get(idx).copied().unwrap_or(0);
+    }
+    !crc
+}
 
 /// ART key encoding version the snapshot entries were written with.
 ///
@@ -219,9 +286,7 @@ pub fn vec_snapshot_marker_key(index: &str) -> Vec<u8> {
     format!("{VEC_SNAPSHOT_MARKER_PREFIX}{index}").into_bytes()
 }
 
-/// Validity marker payload. Written in the same `WriteBatch` as the snapshot
-/// blob; its presence (with matching versions) is what makes a snapshot
-/// trustworthy at open.
+/// Legacy v1 validity marker payload (retained for compatibility).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotMarker {
     pub format_version: u32,
@@ -250,6 +315,125 @@ impl SnapshotMarker {
     /// apply to them, so retiring ART snapshots must not force a graph rebuild.
     pub fn matches_current_format(&self) -> bool {
         self.format_version == INDEX_SNAPSHOT_FORMAT_VERSION
+    }
+}
+
+/// Checksummed, WAL-sequence-stamped v2 validity marker (`idxsnapv:` / `vecsnapv:`).
+///
+/// Layout (44 bytes little-endian):
+/// - `0..4`:   `magic` (`b"ISNV"`)
+/// - `4..8`:   `format_version` (`u32`)
+/// - `8..12`:  `key_encoding_version` (`u32`)
+/// - `12..20`: `checkpoint_wal_seq` (`u64`)
+/// - `20..28`: `checkpoint_redo_seq` (`u64`)
+/// - `28..36`: `checkpointed_at_secs` (`u64`)
+/// - `36..40`: `blob_crc32c` (`u32`)
+/// - `40..44`: `header_crc32c` (`u32` over bytes `0..40`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotMarkerV2 {
+    pub magic: [u8; 4],
+    pub format_version: u32,
+    pub key_encoding_version: u32,
+    pub checkpoint_wal_seq: u64,
+    pub checkpoint_redo_seq: u64,
+    pub checkpointed_at_secs: u64,
+    pub blob_crc32c: u32,
+    pub header_crc32c: u32,
+}
+
+impl SnapshotMarkerV2 {
+    pub fn new(checkpoint_wal_seq: u64, checkpoint_redo_seq: u64, blob_crc32c: u32) -> Self {
+        let checkpointed_at_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut marker = Self {
+            magic: SNAPSHOT_MARKER_V2_MAGIC,
+            format_version: INDEX_SNAPSHOT_FORMAT_VERSION,
+            key_encoding_version: ART_KEY_ENCODING_VERSION,
+            checkpoint_wal_seq,
+            checkpoint_redo_seq,
+            checkpointed_at_secs,
+            blob_crc32c,
+            header_crc32c: 0,
+        };
+        let encoded = marker.encode_without_header_crc();
+        marker.header_crc32c = crc32c(encoded.get(..40).unwrap_or_default());
+        marker
+    }
+
+    fn encode_without_header_crc(&self) -> [u8; SNAPSHOT_MARKER_V2_LEN] {
+        let mut buf = [0u8; SNAPSHOT_MARKER_V2_LEN];
+        if let Some(dst) = buf.get_mut(0..4) {
+            dst.copy_from_slice(&self.magic);
+        }
+        if let Some(dst) = buf.get_mut(4..8) {
+            dst.copy_from_slice(&self.format_version.to_le_bytes());
+        }
+        if let Some(dst) = buf.get_mut(8..12) {
+            dst.copy_from_slice(&self.key_encoding_version.to_le_bytes());
+        }
+        if let Some(dst) = buf.get_mut(12..20) {
+            dst.copy_from_slice(&self.checkpoint_wal_seq.to_le_bytes());
+        }
+        if let Some(dst) = buf.get_mut(20..28) {
+            dst.copy_from_slice(&self.checkpoint_redo_seq.to_le_bytes());
+        }
+        if let Some(dst) = buf.get_mut(28..36) {
+            dst.copy_from_slice(&self.checkpointed_at_secs.to_le_bytes());
+        }
+        if let Some(dst) = buf.get_mut(36..40) {
+            dst.copy_from_slice(&self.blob_crc32c.to_le_bytes());
+        }
+        if let Some(dst) = buf.get_mut(40..44) {
+            dst.copy_from_slice(&self.header_crc32c.to_le_bytes());
+        }
+        buf
+    }
+
+    pub fn encode(&self) -> [u8; SNAPSHOT_MARKER_V2_LEN] {
+        let mut out = self.encode_without_header_crc();
+        let hdr_crc = crc32c(out.get(..40).unwrap_or_default());
+        if let Some(dst) = out.get_mut(40..44) {
+            dst.copy_from_slice(&hdr_crc.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != SNAPSHOT_MARKER_V2_LEN {
+            return None;
+        }
+        let magic: [u8; 4] = bytes.get(0..4)?.try_into().ok()?;
+        if magic != SNAPSHOT_MARKER_V2_MAGIC {
+            return None;
+        }
+        let header_crc32c = u32::from_le_bytes(bytes.get(40..44)?.try_into().ok()?);
+        if crc32c(bytes.get(0..40)?) != header_crc32c {
+            return None;
+        }
+        Some(Self {
+            magic,
+            format_version: u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?),
+            key_encoding_version: u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?),
+            checkpoint_wal_seq: u64::from_le_bytes(bytes.get(12..20)?.try_into().ok()?),
+            checkpoint_redo_seq: u64::from_le_bytes(bytes.get(20..28)?.try_into().ok()?),
+            checkpointed_at_secs: u64::from_le_bytes(bytes.get(28..36)?.try_into().ok()?),
+            blob_crc32c: u32::from_le_bytes(bytes.get(36..40)?.try_into().ok()?),
+            header_crc32c,
+        })
+    }
+
+    pub fn matches_art(&self) -> bool {
+        self.format_version == INDEX_SNAPSHOT_FORMAT_VERSION && self.key_encoding_version == ART_KEY_ENCODING_VERSION
+    }
+
+    pub fn matches_vector(&self) -> bool {
+        self.format_version == INDEX_SNAPSHOT_FORMAT_VERSION
+    }
+
+    pub fn validate_blob(&self, blob: &[u8]) -> bool {
+        crc32c(blob) == self.blob_crc32c
     }
 }
 
@@ -346,11 +530,15 @@ pub struct IndexOpenReport {
     /// Sprinter 746342a0bfbb: graph dump files and staging directories in
     /// `hnsw_snapshots/` that no valid sidecar referenced, deleted at open.
     pub vector_dump_files_swept: u64,
+    /// N-L02: WAL-tail row updates replayed incrementally atop snapshots.
+    pub wal_tail_rows_replayed: u64,
+    /// N-L02: tables forced to full scan due to a WAL gap or corrupt CRC.
+    pub wal_gap_fallbacks: u64,
     pub elapsed_ms: f64,
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -411,5 +599,34 @@ mod tests {
         remove_graph_dump(dir.path(), &a).unwrap();
         assert!(names(dir.path()).is_empty());
         remove_graph_dump(dir.path(), &a).expect("removing an absent dump is fine");
+    }
+
+    #[test]
+    fn crc32c_matches_rfc3720_test_vector() {
+        assert_eq!(crc32c(b""), 0x0000_0000);
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    }
+
+    #[test]
+    fn snapshot_marker_v2_roundtrip_and_corruption_detection() {
+        let blob = b"snapshot-payload-bytes";
+        let marker = SnapshotMarkerV2::new(42, 1024, crc32c(blob));
+        assert!(marker.matches_art());
+        assert!(marker.matches_vector());
+        assert!(marker.validate_blob(blob));
+        assert!(!marker.validate_blob(b"snapshot-payload-corrupt"));
+
+        let encoded = marker.encode();
+        assert_eq!(encoded.len(), SNAPSHOT_MARKER_V2_LEN);
+        let decoded = SnapshotMarkerV2::decode(&encoded).expect("valid v2 marker");
+        assert_eq!(decoded, marker);
+
+        let mut bad_header = encoded;
+        bad_header[14] ^= 0xFF;
+        assert!(SnapshotMarkerV2::decode(&bad_header).is_none());
+
+        let mut bad_magic = encoded;
+        bad_magic[0] = b'X';
+        assert!(SnapshotMarkerV2::decode(&bad_magic).is_none());
     }
 }

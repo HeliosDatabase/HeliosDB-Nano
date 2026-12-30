@@ -7,8 +7,8 @@ use std::time::Instant;
 use super::core::canonical::{pk_merkle_root, sha256_hex};
 use super::core::error::OadsError;
 use super::core::spectx::{
-    BeginProposalSpec, DataPrManifest, GuardSeverity, InverseRowFingerprint, ProposalRecord, ProposalState,
-    RaceCandidateScore, RaceResult, SignMode,
+    parse_inline_guard, BeginProposalSpec, DataPrManifest, GuardSeverity, GuardSpec, InverseRowFingerprint,
+    ProposalRecord, ProposalState, RaceCandidateScore, RaceResult, SignMode,
 };
 use super::core::traits::OadsReceiptSigner;
 use super::guard_eval::evaluate_guards;
@@ -19,6 +19,23 @@ use crate::storage::branch_diff::{self, BranchChangeKind};
 use crate::storage::dump::sql_text::quote_table_name;
 use crate::storage::{BranchOptions, BranchStorageMode, BRANCH_EXPIRES_AT_UNIX_MS, BRANCH_STORAGE_MODE};
 use crate::{EmbeddedDatabase, Value};
+
+/// Resolve registered guards plus any inline guards attached to `rec`.
+pub(crate) fn resolve_proposal_guards(
+    runtime: &OadsRuntime,
+    rec: &ProposalRecord,
+) -> std::result::Result<Vec<GuardSpec>, OadsError> {
+    let mut guards = runtime.proposal_store.list_guards();
+    for (idx, raw) in rec.inline_guards.iter().enumerate() {
+        let trimmed = raw.trim();
+        if guards.iter().any(|g| g.name.eq_ignore_ascii_case(trimmed)) {
+            continue;
+        }
+        let parsed = parse_inline_guard(trimmed, &format!("inline_{}_{}", rec.name, idx))?;
+        guards.push(parsed);
+    }
+    Ok(guards)
+}
 
 /// Create a new proposal backed by an isolated `EPHEMERAL` (or requested mode) branch.
 pub fn begin_proposal(
@@ -37,6 +54,15 @@ pub fn begin_proposal(
             return Err(OadsError::InvalidSyntax(format!(
                 "active proposal '{name}' already exists"
             )));
+        }
+    }
+
+    // Validate inline guards upfront so malformed guards fail closed before creating a branch.
+    let registered_guards = runtime.proposal_store.list_guards();
+    for (idx, raw) in spec.inline_guards.iter().enumerate() {
+        let trimmed = raw.trim();
+        if !registered_guards.iter().any(|g| g.name.eq_ignore_ascii_case(trimmed)) {
+            let _ = parse_inline_guard(trimmed, &format!("inline_{name}_{idx}"))?;
         }
     }
 
@@ -126,7 +152,7 @@ pub fn prove_proposal(
         )));
     }
 
-    let guards = runtime.proposal_store.list_guards();
+    let guards = resolve_proposal_guards(runtime, &rec)?;
     let verdicts = evaluate_guards(db, &rec, &guards, None, true)?;
     let all_block_passed = verdicts.iter().all(|v| v.passed || v.severity == GuardSeverity::Warn);
 
@@ -344,8 +370,8 @@ pub fn promote_proposal(
         .map_err(|e| OadsError::Internal(format!("generate_branch_patch failed: {e}")))?;
 
     // Check non-SQL-query guards (NO_DDL_DROP, NO_TRUNCATE, MAX_ROWS_AFFECTED, MAX_DELETE_RATIO) first
-    // before mutating, and collect all guards for post-apply in-txn verification.
-    let guards = runtime.proposal_store.list_guards();
+    // before mutating, and collect all guards (including inline_guards) for post-apply in-txn verification.
+    let guards = resolve_proposal_guards(runtime, &rec)?;
 
     // Capture inverse fingerprints for conflict-checked REVERT PROPOSAL.
     let mut inverse_patch = Vec::with_capacity(patch_entries.len());
@@ -596,7 +622,6 @@ pub fn race_proposals(
     if proposals.is_empty() {
         return Err(OadsError::InvalidSyntax("RACE requires at least one proposal".into()));
     }
-    let guards = runtime.proposal_store.list_guards();
     let score_sql = if crate::starts_with_icase(score_expr.trim_start(), "SELECT") {
         score_expr.to_string()
     } else {
@@ -610,11 +635,10 @@ pub fn race_proposals(
             .iter()
             .map(|name| {
                 let name = name.clone();
-                let guards = &guards;
                 let score_sql = &score_sql;
                 scope.spawn(move || {
                     let _user = crate::privileges::request::act_for(user.clone());
-                    evaluate_race_candidate(db, runtime, &name, guards, score_sql, timeout_ms)
+                    evaluate_race_candidate(db, runtime, &name, score_sql, timeout_ms)
                 })
             })
             .collect();
@@ -678,7 +702,6 @@ fn evaluate_race_candidate(
     db: &EmbeddedDatabase,
     runtime: &OadsRuntime,
     name: &str,
-    guards: &[super::core::spectx::GuardSpec],
     score_sql: &str,
     timeout_ms: u64,
 ) -> RaceCandidateScore {
@@ -692,7 +715,19 @@ fn evaluate_race_candidate(
             elapsed_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
         };
     };
-    let verdicts = match evaluate_guards(db, &rec, guards, None, false) {
+    let guards = match resolve_proposal_guards(runtime, &rec) {
+        Ok(g) => g,
+        Err(e) => {
+            return RaceCandidateScore {
+                proposal: name.to_string(),
+                passed: false,
+                score: None,
+                error: Some(e.to_string()),
+                elapsed_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+            };
+        }
+    };
+    let verdicts = match evaluate_guards(db, &rec, &guards, None, false) {
         Ok(v) => v,
         Err(e) => {
             return RaceCandidateScore {

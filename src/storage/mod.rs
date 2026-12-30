@@ -25,7 +25,7 @@ pub(crate) mod branch_freeze;
 // `engine`), so the write-gate funnel scan checks its writes like any other.
 pub(crate) mod branch_view;
 mod branch_worker;
-mod catalog;
+pub(crate) mod catalog;
 pub mod catalog_history;
 pub mod commit_bus;
 #[cfg(test)]
@@ -99,6 +99,8 @@ pub(crate) mod store_view;
 // the dataset key through the same codec.
 pub mod tde;
 pub mod time_travel;
+pub mod memory_budget;
+pub mod row_format_v2;
 // Spec R5.1: the per-table writer lock.
 pub(crate) mod table_locks;
 // Spec R5.5: what a row version written before a table's layout changed needs to be
@@ -106,6 +108,7 @@ pub(crate) mod table_locks;
 pub(crate) mod table_layout;
 pub(crate) mod table_moves;
 mod transaction;
+pub(crate) use engine::AsOfSnapshotReader;
 pub(crate) use transaction::{StagedEscrowDelta, StatementQueryReadGuard};
 mod vector_index;
 pub mod version_gc;
@@ -151,8 +154,9 @@ pub mod art_manager;
 pub mod art_node;
 pub mod index_form;
 
-// Durable index snapshots (R4.2)
+// Durable index snapshots (R4.2) & crash-incremental WAL replay (N-L02)
 pub mod index_snapshot;
+pub mod index_wal_replay;
 
 // Self-Maintaining Filter Index (SMFI) modules - Phase 1-4
 pub mod columnar_zone_summary;
@@ -191,7 +195,7 @@ pub use engine::{
 pub(crate) use engine::{
     ColumnarAggregateOp, ColumnarAggregateSpec, SimpleIntHavingOp, SimpleIntHavingSpec, StackDataKey,
 };
-pub use gin_index::{GinIndex, GinIndexStats};
+pub use gin_index::{GinIndex, GinIndexManager, GinIndexStats};
 pub use index_snapshot::{IndexOpenReport, IndexSnapshotPersistReport};
 pub use keyspace::{Classified, KeyClass};
 pub use layout_epochs::{LayoutEpochs, LayoutStamp, StatementScope};

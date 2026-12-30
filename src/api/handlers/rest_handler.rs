@@ -20,6 +20,51 @@ use crate::api::{
 };
 use crate::Error;
 
+fn parse_rest_as_of(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("as_of parameter must not be empty"));
+    }
+    if trimmed.eq_ignore_ascii_case("now") {
+        return Ok("AS OF NOW".to_string());
+    }
+    if let Some(scn_s) = trimmed.strip_prefix("scn.") {
+        let scn: u64 = scn_s
+            .parse()
+            .map_err(|_| ApiError::bad_request(format!("Invalid as_of SCN: '{trimmed}'")))?;
+        return Ok(format!("AS OF SCN {scn}"));
+    }
+    if let Some(txn_s) = trimmed
+        .strip_prefix("txn.")
+        .or_else(|| trimmed.strip_prefix("transaction."))
+    {
+        let txn: u64 = txn_s
+            .parse()
+            .map_err(|_| ApiError::bad_request(format!("Invalid as_of transaction: '{trimmed}'")))?;
+        return Ok(format!("AS OF TRANSACTION {txn}"));
+    }
+    let ts_raw = trimmed.strip_prefix("ts.").unwrap_or(trimmed);
+    if let Ok(num) = ts_raw.parse::<u64>() {
+        let dt = if num >= 10_000_000_000 {
+            i64::try_from(num)
+                .ok()
+                .and_then(chrono::DateTime::from_timestamp_millis)
+        } else {
+            i64::try_from(num)
+                .ok()
+                .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        }
+        .ok_or_else(|| ApiError::bad_request(format!("Invalid as_of timestamp: '{trimmed}'")))?;
+        return Ok(format!("AS OF TIMESTAMP '{}'", dt.to_rfc3339()));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts_raw) {
+        return Ok(format!("AS OF TIMESTAMP '{}'", dt.to_rfc3339()));
+    }
+    Err(ApiError::bad_request(format!(
+        "Invalid as_of parameter '{trimmed}': expected now, scn.<n>, txn.<n>, ts.<rfc3339|unix>, unix timestamp, or RFC3339"
+    )))
+}
+
 /// Convert a `crate::Value` to a `serde_json::Value`.
 fn value_to_json(val: &crate::Value) -> serde_json::Value {
     serde_json::Value::from(val)
@@ -73,10 +118,19 @@ pub async fn rest_select(
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
     info!(table = %table, "REST SELECT");
 
-    let query = TableQuery::parse(params).map_err(|e| table_error("SELECT", &table, e))?;
+    let mut as_of = None;
+    let mut table_params = Vec::with_capacity(params.len());
+    for (name, value) in params {
+        if name == "as_of" {
+            as_of = Some(parse_rest_as_of(&value)?);
+        } else {
+            table_params.push((name, value));
+        }
+    }
+    let query = TableQuery::parse(table_params).map_err(|e| table_error("SELECT", &table, e))?;
 
     let (tuples, columns) = RestExecutor::new(state.db.clone())
-        .select_with_rls(
+        .select_with_rls_as_of(
             &table,
             query.select.as_deref().unwrap_or("*"),
             &query.filters,
@@ -84,6 +138,7 @@ pub async fn rest_select(
             query.limit,
             query.offset,
             caller.row_scope(),
+            as_of.as_deref(),
         )
         .map_err(|e| table_error("SELECT", &table, e))?;
 
@@ -113,10 +168,17 @@ pub async fn rest_select(
 pub async fn rest_insert(
     State(state): State<AppState>,
     Path(table): Path<String>,
+    Query(params): Query<Vec<(String, String)>>,
     caller: Caller,
     Json(body): Json<serde_json::Value>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     info!(table = %table, "REST INSERT");
+
+    if params.iter().any(|(k, _)| k == "as_of") {
+        return Err(ApiError::bad_request(
+            "as_of query parameter is only supported on GET /rest/v1/:table",
+        ));
+    }
 
     let executor = RestExecutor::new(state.db.clone());
 
@@ -159,6 +221,12 @@ pub async fn rest_update(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     info!(table = %table, "REST UPDATE");
 
+    if params.iter().any(|(k, _)| k == "as_of") {
+        return Err(ApiError::bad_request(
+            "as_of query parameter is only supported on GET /rest/v1/:table",
+        ));
+    }
+
     let query = TableQuery::parse_for_write(params).map_err(|e| table_error("UPDATE", &table, e))?;
     let affected = RestExecutor::new(state.db.clone())
         .update_with_rls(&table, &body, &query.filters, caller.row_scope())
@@ -183,6 +251,12 @@ pub async fn rest_delete(
     caller: Caller,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     info!(table = %table, "REST DELETE");
+
+    if params.iter().any(|(k, _)| k == "as_of") {
+        return Err(ApiError::bad_request(
+            "as_of query parameter is only supported on GET /rest/v1/:table",
+        ));
+    }
 
     let query = TableQuery::parse_for_write(params).map_err(|e| table_error("DELETE", &table, e))?;
     let affected = RestExecutor::new(state.db.clone())
@@ -338,7 +412,14 @@ mod tests {
 
         let body = serde_json::json!({"id": 1, "label": "test"});
 
-        let result = rest_insert(State(state), Path("items".to_string()), Caller::Direct, Json(body)).await;
+        let result = rest_insert(
+            State(state),
+            Path("items".to_string()),
+            Query(Vec::new()),
+            Caller::Direct,
+            Json(body),
+        )
+        .await;
 
         assert!(result.is_ok());
         let (status, json) = result.unwrap();
@@ -356,7 +437,14 @@ mod tests {
             {"id": 2, "label": "b"},
         ]);
 
-        let result = rest_insert(State(state), Path("items".to_string()), Caller::Direct, Json(body)).await;
+        let result = rest_insert(
+            State(state),
+            Path("items".to_string()),
+            Query(Vec::new()),
+            Caller::Direct,
+            Json(body),
+        )
+        .await;
 
         assert!(result.is_ok());
         let (_, json) = result.unwrap();
@@ -428,7 +516,14 @@ mod tests {
 
         let body = serde_json::json!("not an object");
 
-        let result = rest_insert(State(state), Path("t".to_string()), Caller::Direct, Json(body)).await;
+        let result = rest_insert(
+            State(state),
+            Path("t".to_string()),
+            Query(Vec::new()),
+            Caller::Direct,
+            Json(body),
+        )
+        .await;
 
         assert!(result.is_err());
     }

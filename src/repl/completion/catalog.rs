@@ -149,7 +149,7 @@ impl CompletionCatalog {
     /// or unconditionally when `force` is true (e.g. attached session after DDL).
     pub fn refresh_from_session(&mut self, session: &dyn ShellSession, force: bool) {
         if let Some(db) = session.embedded() {
-            let branch_count = db.list_branches().map_or(1, |b| b.len());
+            let branch_count = db.storage.list_branches().map_or(1, |b| b.len());
             let current_stamp = (db.storage.schema_generation(), branch_count, db.current_branch());
             if !force && self.stamp.as_ref() == Some(&current_stamp) {
                 return;
@@ -202,36 +202,29 @@ impl CompletionCatalog {
         self.relations = rel_set.into_iter().collect();
         self.columns_by_relation = cols_map;
 
-        if let Ok((rows, _)) = db.query_with_columns("SELECT branch_name FROM hdb_branches") {
+        if let Ok(branches) = db.storage.list_branches() {
             let mut bset = BTreeSet::new();
             bset.insert("main".to_string());
-            for row in rows {
-                if let Some(Value::String(name)) = row.values.first() {
-                    bset.insert(name.clone());
-                }
+            for b in branches {
+                bset.insert(b.name);
             }
             self.branches = bset.into_iter().collect();
         }
 
         let mut fn_set: BTreeSet<String> = BUILTIN_FUNCTIONS.iter().map(|s| (*s).to_string()).collect();
-        if let Ok((rows, _)) = db.query_with_columns("SELECT routine_name FROM hdb_routines") {
-            for row in rows {
-                if let Some(Value::String(name)) = row.values.first() {
-                    fn_set.insert(name.clone());
-                }
-            }
+        for f in db.function_registry.list_functions() {
+            fn_set.insert(f);
+        }
+        for p in db.function_registry.list_procedures() {
+            fn_set.insert(p);
         }
         self.functions = fn_set.into_iter().collect();
 
-        if let Ok((rows, _)) = db.query_with_columns("SELECT name FROM hdb_settings") {
-            let mut sset: BTreeSet<String> = self.settings.iter().cloned().collect();
-            for row in rows {
-                if let Some(Value::String(name)) = row.values.first() {
-                    sset.insert(name.clone());
-                }
-            }
-            self.settings = sset.into_iter().collect();
+        let mut sset: BTreeSet<String> = self.settings.iter().cloned().collect();
+        for def in crate::sql::params::PARAMS {
+            sset.insert(crate::sql::params::display_name(def.name).to_string());
         }
+        self.settings = sset.into_iter().collect();
 
         self.stamp = Some(stamp);
     }
@@ -367,5 +360,47 @@ fn str_col(values: &[Value], index: usize) -> String {
     match values.get(index) {
         Some(Value::String(s)) => s.clone(),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::tenant::{IsolationMode, TenantContext};
+    use crate::EmbeddedDatabase;
+
+    #[test]
+    fn refresh_from_embedded_charges_zero_tenant_qps() {
+        let db = EmbeddedDatabase::new_in_memory().expect("in-memory db");
+        let tenant = db
+            .tenant_manager
+            .register_tenant("qps_free_catalog".to_string(), IsolationMode::SharedSchema);
+        db.tenant_manager.set_current_context(TenantContext {
+            tenant_id: tenant.id,
+            user_id: "u1".to_string(),
+            roles: Vec::new(),
+            isolation_mode: IsolationMode::SharedSchema,
+        });
+        db.execute("CREATE TABLE catalog_t (id INT PRIMARY KEY, v TEXT)")
+            .expect("create table");
+        let before = db
+            .tenant_manager
+            .get_quota_tracking(tenant.id)
+            .map_or(0, |q| q.queries_this_window);
+
+        let mut catalog = CompletionCatalog::new();
+        catalog.refresh_from_session(&db, false);
+        catalog.refresh_from_session(&db, true);
+
+        let after = db
+            .tenant_manager
+            .get_quota_tracking(tenant.id)
+            .map_or(0, |q| q.queries_this_window);
+        assert_eq!(after, before, "CompletionCatalog refresh must not charge tenant QPS");
+        assert!(catalog.relations.iter().any(|r| r == "catalog_t"));
+        assert!(catalog.branches.iter().any(|b| b == "main"));
+        assert!(!catalog.functions.is_empty());
+        assert!(!catalog.settings.is_empty());
     }
 }

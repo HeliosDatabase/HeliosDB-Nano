@@ -845,10 +845,16 @@ fn bind_bare_names(ctx: &mut ExecutionContext<'_>, sql: &str, column_first: bool
     if !names_something {
         return unchanged();
     }
+    if crate::sql::parser::check_sql_lexical_depth(sql).is_err() {
+        return unchanged();
+    }
     let Some(mut statement) = BodyStatement::parse(sql) else {
         // Not this parser's grammar: the engine reads it as written.
         return unchanged();
     };
+    if crate::sql::parser::check_statements_expr_depth(&statement.parts).is_err() {
+        return unchanged();
+    }
 
     let names = statement.names();
     if names.has_placeholder {

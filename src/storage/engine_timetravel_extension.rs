@@ -48,8 +48,7 @@ impl StorageEngine {
         // For each row, read the version at the snapshot
         for row_id in seen_rows {
             if let Some(value) = self.snapshot_manager.read_at_snapshot(table_name, row_id, snapshot_ts)? {
-                let tuple: Tuple = bincode::deserialize(&value)
-                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+                let tuple: Tuple = super::row_format_v2::decode_row_auto(&value)?;
                 tuples.push(tuple);
             }
         }

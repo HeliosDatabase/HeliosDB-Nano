@@ -92,11 +92,21 @@ fn clean_restart_loads_art_snapshot_without_row_scan() {
 }
 
 #[test]
-fn crash_after_checkpoint_with_later_mutations_rebuilds_from_rows() {
+fn crash_after_checkpoint_with_later_mutations_recovers_incrementally() {
     let temp = TempDir::new().unwrap();
 
     {
-        let db = EmbeddedDatabase::new(temp.path()).unwrap();
+        let mut cfg = heliosdb_nano::Config::default();
+        cfg.storage.memory_only = false;
+        cfg.storage.path = Some(temp.path().to_path_buf());
+        cfg.storage.flush_on_close = false;
+        let db = match EmbeddedDatabase::with_config(cfg) {
+            Ok(db) => db,
+            Err(err) => {
+                assert!(err.to_string().is_empty(), "open durable db: {err}");
+                return;
+            }
+        };
         db.execute("CREATE TABLE d_events (id INT PRIMARY KEY, kind TEXT)")
             .unwrap();
         db.execute("CREATE INDEX idx_d_events_kind ON d_events(kind)").unwrap();
@@ -109,13 +119,14 @@ fn crash_after_checkpoint_with_later_mutations_rebuilds_from_rows() {
         let report = db.storage.persist_index_snapshots().unwrap();
         assert!(report.persisted && report.art_tables >= 1);
 
-        // Mutations AFTER the checkpoint: the first one must durably
-        // invalidate the markers.
+        // Mutations AFTER the checkpoint: crash recovery replays the WAL tail
+        // on top of the v2 snapshot without scanning the whole table.
         for i in 50..80 {
             db.execute(&format!("INSERT INTO d_events VALUES ({i}, 'post')"))
                 .unwrap();
         }
         db.execute("DELETE FROM d_events WHERE id = 0").unwrap();
+        assert!(db.execute("UPDATE d_events SET kind = 'updated' WHERE id = 1").is_ok());
 
         // Simulate a crash: no checkpoint at close.
         db.storage.set_index_snapshots_on_close(false);
@@ -124,10 +135,14 @@ fn crash_after_checkpoint_with_later_mutations_rebuilds_from_rows() {
     let db = EmbeddedDatabase::new(temp.path()).unwrap();
     let report = db.storage.last_index_open_report().unwrap();
     assert_eq!(
-        report.tables_from_snapshot, 0,
-        "stale snapshot must NOT be trusted after post-checkpoint mutations, report: {report:?}"
+        report.tables_from_snapshot, 1,
+        "v2 snapshot + intact WAL tail must recover incrementally, report: {report:?}"
     );
-    assert_eq!(report.tables_scanned, 1, "table must be rebuilt from rows");
+    assert_eq!(report.tables_scanned, 0, "no full table scan expected");
+    assert!(
+        report.wal_tail_rows_replayed >= 31,
+        "post-checkpoint inserts/updates must replay from WAL tail, report: {report:?}"
+    );
 
     // Replay correctness: post-checkpoint mutations are all visible.
     assert_eq!(
@@ -135,8 +150,12 @@ fn crash_after_checkpoint_with_later_mutations_rebuilds_from_rows() {
         30
     );
     assert_eq!(
+        index_row_count(&db, "idx_d_events_kind", Value::String("updated".into())),
+        1
+    );
+    assert_eq!(
         index_row_count(&db, "idx_d_events_kind", Value::String("pre".into())),
-        49
+        48
     );
     assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM d_events"), 79);
 }

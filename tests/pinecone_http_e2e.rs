@@ -550,3 +550,215 @@ async fn pinecone_metrics_branch_isolation_and_disk_persistence() {
         assert_eq!(q["matches"][0]["id"], "a");
     }
 }
+
+async fn pinecone_fetch(
+    app: &axum::Router,
+    index: &str,
+    id: &str,
+    namespace: Option<&str>,
+) -> (StatusCode, JsonValue) {
+    let qs = namespace
+        .filter(|ns| !ns.is_empty())
+        .map(|ns| format!("&namespace={ns}"))
+        .unwrap_or_default();
+    call_json(
+        app,
+        Method::GET,
+        &format!("/indexes/{index}/vectors/fetch?ids={id}{qs}"),
+        &[],
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn pinecone_d3_same_id_namespace_isolation_finite_check_and_atomic_upsert() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let app = test_router(Arc::clone(&db));
+
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/indexes",
+        &[],
+        Some(json!({ "name": "ns-iso", "dimension": 2, "metric": "cosine" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Upsert identical ID "shared-1" into default "", "ns-a", and "ns-b"
+    for (ns, vals, tag) in [
+        ("", [1.0, 0.0], "def"),
+        ("ns-a", [0.0, 1.0], "a"),
+        ("ns-b", [-1.0, 0.0], "b"),
+    ] {
+        let (st, res) = call_json(
+            &app,
+            Method::POST,
+            "/indexes/ns-iso/vectors/upsert",
+            &[],
+            Some(json!({
+                "namespace": ns,
+                "vectors": [{ "id": "shared-1", "values": vals, "metadata": { "ns": tag } }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+    }
+
+    // Fetch each namespace -> distinct vector & metadata preserved
+    for (ns, tag) in [(Some("ns-a"), "a"), (Some("ns-b"), "b"), (None, "def")] {
+        let (st, f) = pinecone_fetch(&app, "ns-iso", "shared-1", ns).await;
+        assert_eq!(st, StatusCode::OK, "ns={ns:?}: {f}");
+        assert_eq!(f["vectors"]["shared-1"]["metadata"]["ns"], tag, "ns={ns:?}: {f}");
+    }
+
+    // Delete "shared-1" from "ns-a" -> default and "ns-b" unaffected
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/indexes/ns-iso/vectors/delete",
+        &[],
+        Some(json!({ "ids": ["shared-1"], "namespace": "ns-a" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, fa) = pinecone_fetch(&app, "ns-iso", "shared-1", Some("ns-a")).await;
+    assert!(fa["vectors"].as_object().unwrap().is_empty(), "{fa}");
+    let (_, fb) = pinecone_fetch(&app, "ns-iso", "shared-1", Some("ns-b")).await;
+    assert_eq!(fb["vectors"]["shared-1"]["metadata"]["ns"], "b", "{fb}");
+
+    // DeleteAll on "ns-b" leaves default "" intact
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/indexes/ns-iso/vectors/delete",
+        &[],
+        Some(json!({ "deleteAll": true, "namespace": "ns-b" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, fdef) = pinecone_fetch(&app, "ns-iso", "shared-1", None).await;
+    assert_eq!(fdef["vectors"]["shared-1"]["metadata"]["ns"], "def", "{fdef}");
+
+    // Atomic batch upsert rollback when second item fails dimension check
+    let (st, bad_up) = call_json(
+        &app,
+        Method::POST,
+        "/indexes/ns-iso/vectors/upsert",
+        &[],
+        Some(json!({
+            "namespace": "ns-batch",
+            "vectors": [
+                { "id": "b1", "values": [1.0, 0.0] },
+                { "id": "b2", "values": [1.0, 0.0, 9.0] }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_up}");
+    let (_, fbatch) = pinecone_fetch(&app, "ns-iso", "b1", Some("ns-batch")).await;
+    assert!(fbatch["vectors"].as_object().unwrap().is_empty(), "{fbatch}");
+}
+
+async fn assert_pinecone_large_metric_ok(app: &axum::Router, name: &str, dim: usize, metric: &str) {
+    let (st, created) = call_json(
+        app,
+        Method::POST,
+        "/indexes",
+        &[],
+        Some(json!({ "name": name, "dimension": dim, "metric": metric })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+
+    let mut v1 = vec![0.0_f64; dim];
+    let mut v2 = vec![0.0_f64; dim];
+    v1[0] = 1e20_f64;
+    v2[0] = 1e38_f64;
+    for ns in ["", "ns-a"] {
+        let (st, up) = call_json(
+            app,
+            Method::POST,
+            &format!("/indexes/{name}/vectors/upsert"),
+            &[],
+            Some(json!({
+                "namespace": ns,
+                "vectors": [
+                    { "id": "p1", "values": v1 },
+                    { "id": "p2", "values": v2 }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{up}");
+
+        let (st, q) = call_json(
+            app,
+            Method::POST,
+            &format!("/indexes/{name}/query"),
+            &[],
+            Some(json!({ "namespace": ns, "vector": v1, "topK": 2 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{q}");
+        let matches = q["matches"].as_array().unwrap();
+        assert!(!matches.is_empty(), "{q}");
+        assert!(matches.iter().all(|m| m["score"].as_f64().is_some_and(f64::is_finite)), "{q}");
+    }
+}
+
+#[tokio::test]
+async fn pinecone_d3_large_finite_cosine_euclidean_dot_and_restart_recovery() {
+    let mem_db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let mem_app = test_router(Arc::clone(&mem_db));
+    for (name, dim, metric) in [
+        ("cos-3", 3, "cosine"),
+        ("cos-16", 16, "cosine"),
+        ("euc-3", 3, "euclidean"),
+        ("dot-3", 3, "dotproduct"),
+    ] {
+        assert_pinecone_large_metric_ok(&mem_app, name, dim, metric).await;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let disk_db = Arc::new(EmbeddedDatabase::new(dir.path()).unwrap());
+        let disk_app = test_router(Arc::clone(&disk_db));
+        assert_pinecone_large_metric_ok(&disk_app, "disk-cos", 3, "cosine").await;
+        assert_pinecone_large_metric_ok(&disk_app, "disk-euc", 3, "euclidean").await;
+
+        disk_db
+            .execute("CREATE TABLE sql_large_hnsw (id INT4 PRIMARY KEY, embedding VECTOR(3))")
+            .unwrap();
+        disk_db
+            .execute("INSERT INTO sql_large_hnsw VALUES (1, '[1e20, 0.0, 0.0]'), (2, '[1e38, 0.0, 0.0]')")
+            .unwrap();
+        disk_db
+            .execute("CREATE INDEX sql_large_hnsw_idx ON sql_large_hnsw USING hnsw (embedding vector_cosine_ops)")
+            .unwrap();
+    }
+
+    let reopened = Arc::new(EmbeddedDatabase::new(dir.path()).unwrap());
+    let reopened_app = test_router(Arc::clone(&reopened));
+    for idx in ["disk-cos", "disk-euc"] {
+        for ns in ["", "ns-a"] {
+            let (st, q) = call_json(
+                &reopened_app,
+                Method::POST,
+                &format!("/indexes/{idx}/query"),
+                &[],
+                Some(json!({ "namespace": ns, "vector": [1e20_f64, 0.0, 0.0], "topK": 2 })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{q}");
+            let matches = q["matches"].as_array().unwrap();
+            assert!(!matches.is_empty(), "{q}");
+            assert!(matches.iter().all(|m| m["score"].as_f64().is_some_and(f64::is_finite)), "{q}");
+        }
+    }
+    let rows = reopened
+        .query("SELECT id FROM sql_large_hnsw ORDER BY embedding <=> '[1e20, 0.0, 0.0]' LIMIT 2", &[])
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+}

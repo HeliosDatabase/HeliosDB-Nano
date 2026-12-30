@@ -251,6 +251,7 @@ fn parse_error(part: &str, error: &sqlparser::parser::ParserError) -> Error {
 /// parts it has not (`DO NOTHING`, `INSERT DEFAULT VALUES`, `RETURNING`, a
 /// leading `WITH`), and parse both.
 fn parse(sql: &str) -> Result<MergeSyntax> {
+    crate::sql::parser::check_sql_lexical_depth(sql)?;
     let sql = sql_scan::statement_text(sql);
     let toks = sql_scan::tokens(sql);
     let merge_at = leading_merge_token(sql, &toks).ok_or_else(|| syntax_error("not a MERGE INTO statement"))?;

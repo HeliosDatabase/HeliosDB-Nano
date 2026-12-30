@@ -830,8 +830,55 @@ mod worker_write {
         crate::runtime_offload::off_worker(again)
     }
 
+    const SCRATCH_HIGH_WATER: usize = 256 * 1024;
+    pub(super) const SCRATCH_RETAIN: usize = 64 * 1024;
+
     thread_local! {
         static WORKER_BATCH_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[inline]
+    pub(super) fn shrink_scratch_if_oversized(scratch: &mut Vec<u8>) {
+        scratch.clear();
+        if scratch.capacity() > SCRATCH_HIGH_WATER {
+            scratch.shrink_to(SCRATCH_RETAIN);
+        }
+    }
+
+    /// `DB::write` of a statement's group on the `DirectRedoLgwr` path, avoiding
+    /// copying `batch.data()` into `WORKER_BATCH_SCRATCH` when a ring pin is held.
+    pub(super) fn write_with_redo_pin(
+        db: &DB,
+        batch: WriteBatch,
+        pin: Option<crate::storage::redo_lgwr::RedoRingReadPin<'_>>,
+    ) -> Result<(), rocksdb::Error> {
+        let Some(pin) = pin else {
+            return write(db, batch, true);
+        };
+        #[cfg(any(test, feature = "internal-tests"))]
+        let injected = super::STALL_NEXT_WORKER_WRITE.with(|stall| stall.get());
+        #[cfg(not(any(test, feature = "internal-tests")))]
+        let injected = false;
+        if injected {
+            drop(pin);
+            return write(db, batch, true);
+        }
+        let nowait_opts = memtable_only_no_wait();
+        let retry_opts = super::memtable_only_batch_write_opts();
+        match db.write_opt(batch, nowait_opts) {
+            Err(error) if error.kind() == rocksdb::ErrorKind::Incomplete => {
+                let bytes = pin.read_payload_verified();
+                drop(pin);
+                let Some(bytes) = bytes else {
+                    return Err(error);
+                };
+                let retry_batch = WriteBatch::from_data(&bytes);
+                STALLED.fetch_add(1, Ordering::Relaxed);
+                let _wait = crate::session::scoped::SessionScopedState::enter_current_wait("LWLock", "WriteStall");
+                crate::runtime_offload::off_worker(|| db.write_opt(retry_batch, retry_opts))
+            }
+            outcome => outcome,
+        }
     }
 
     /// `DB::write` of a statement's group, in a worker-write scope.
@@ -862,7 +909,8 @@ mod worker_write {
             );
         }
         // Fast zero-malloc path: reuse thread-local byte scratch so un-stalled
-        // writes avoid allocating a backup `Vec<u8>` on every batch.
+        // writes avoid allocating a backup `Vec<u8>` on every batch, and shrink
+        // back down after oversized batches so workers never hold 16 MiB TLS buffers.
         WORKER_BATCH_SCRATCH.with(|cell| {
             let Ok(mut scratch) = cell.try_borrow_mut() else {
                 let bytes = batch.data().to_vec();
@@ -876,12 +924,16 @@ mod worker_write {
             match db.write_opt(batch, nowait_opts) {
                 Err(error) if error.kind() == rocksdb::ErrorKind::Incomplete => {
                     let retry_batch = WriteBatch::from_data(&scratch);
+                    shrink_scratch_if_oversized(&mut scratch);
                     drop(scratch);
                     STALLED.fetch_add(1, Ordering::Relaxed);
                     let _wait = crate::session::scoped::SessionScopedState::enter_current_wait("LWLock", "WriteStall");
                     crate::runtime_offload::off_worker(|| db.write_opt(retry_batch, retry_opts))
                 }
-                outcome => outcome,
+                outcome => {
+                    shrink_scratch_if_oversized(&mut scratch);
+                    outcome
+                }
             }
         })
     }
@@ -2642,7 +2694,12 @@ impl WriteGate {
             for (_, rec) in ops {
                 buf.extend_from_slice(rec);
             }
-            WriteBatch::from_data(&buf)
+            let sorted = WriteBatch::from_data(&buf);
+            buf.clear();
+            if buf.capacity() > 256 * 1024 {
+                buf.shrink_to(64 * 1024);
+            }
+            sorted
         })
     }
 
@@ -2716,14 +2773,22 @@ impl WriteGate {
             ));
         }
         let applied = if let Some(redo) = redo_engine.filter(|_| oversized_redo_guard.is_none()) {
-            let redo_lsn = match (redo_ticket.as_mut(), redo_batch_bytes) {
-                (Some(ticket), Some(bytes)) => Some(ticket.stage(bytes)?),
-                _ => None,
+            let in_worker = crate::runtime_offload::in_worker_write();
+            let (redo_lsn, redo_pin) = match (redo_ticket.as_mut(), redo_batch_bytes) {
+                (Some(ticket), Some(bytes)) => {
+                    if in_worker {
+                        let (lsn, pin) = ticket.stage_pinned(bytes)?;
+                        (Some(lsn), pin)
+                    } else {
+                        (Some(ticket.stage(bytes)?), None)
+                    }
+                }
+                _ => (None, None),
             };
             #[cfg(any(test, feature = "internal-tests"))]
             redo.test_hooks().run_after_stage()?;
-            let mem_applied = if crate::runtime_offload::in_worker_write() {
-                worker_write::write(db, batch, true)
+            let mem_applied = if in_worker {
+                worker_write::write_with_redo_pin(db, batch, redo_pin)
             } else {
                 db.write_opt(batch, memtable_only_batch_write_opts())
             }
@@ -4114,12 +4179,12 @@ impl WriteGate {
                     if let Some(tup) = maybe_tup {
                         cold_tuple_fallback = Some((tup, raw_vec));
                     } else if !raw_vec.is_empty() {
-                        match bincode::deserialize::<crate::Tuple>(&raw_vec) {
+                        match super::row_format_v2::decode_row_auto(&raw_vec) {
                             Ok(tup) => cold_tuple_fallback = Some((tup, raw_vec)),
                             Err(e) => {
                                 checkpoints.record_opt(staged_guard.resolve_no_checkpoint(false));
                                 finish_err(&mut esc);
-                                return Err(Error::storage(format!("Failed to deserialize tuple: {e}")));
+                                return Err(e);
                             }
                         }
                     }
@@ -4231,12 +4296,12 @@ impl WriteGate {
                 } else if let Some(hit) = cached {
                     let mut tuple = match hit.tuple {
                         Some(t) => (*t).clone(),
-                        None => match bincode::deserialize::<crate::Tuple>(&hit.raw_bytes) {
+                        None => match super::row_format_v2::decode_row_auto(&hit.raw_bytes) {
                             Ok(t) => t,
                             Err(e) => {
                                 checkpoints.record_opt(staged_guard.resolve_no_checkpoint(false));
                                 finish_err(&mut esc);
-                                return Err(Error::storage(format!("Failed to deserialize cached tuple: {e}")));
+                                return Err(e);
                             }
                         },
                     };
@@ -6190,8 +6255,7 @@ impl WriteGate {
                                     if let Some(tup) = maybe_tup {
                                         cold_tuple_fallback = Some((tup, raw_vec));
                                     } else if !raw_vec.is_empty() {
-                                        let tup: crate::Tuple = bincode::deserialize(&raw_vec)
-                                            .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                                        let tup: crate::Tuple = super::row_format_v2::decode_row_auto(&raw_vec)?;
                                         cold_tuple_fallback = Some((tup, raw_vec));
                                     }
                                     None
@@ -6325,8 +6389,7 @@ impl WriteGate {
                 } else if let Some(hit) = cached {
                     let mut tuple = match hit.tuple {
                         Some(t) => (*t).clone(),
-                        None => bincode::deserialize::<crate::Tuple>(&hit.raw_bytes)
-                            .map_err(|e| Error::storage(format!("Failed to deserialize cached tuple: {e}")))?,
+                        None => super::row_format_v2::decode_row_auto(&hit.raw_bytes)?,
                     };
                     if let Some(slot) = tuple.values.get_mut(hit.col_idx) {
                         *slot = if hit.is_int4 {
@@ -7448,6 +7511,15 @@ mod tests {
         assert!(gate.admit().is_err(), "a write after the fence is refused");
         drop(slot);
         assert!(gate.wait_for_writes(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn scratch_buffer_shrinks_above_high_water() {
+        let mut buf = Vec::with_capacity(512 * 1024);
+        buf.resize(400 * 1024, 1u8);
+        buf.clear();
+        worker_write::shrink_scratch_if_oversized(&mut buf);
+        assert!(buf.capacity() <= worker_write::SCRATCH_RETAIN);
     }
 }
 

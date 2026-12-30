@@ -49,7 +49,7 @@ pub fn routes() -> Router<AppState> {
 
 /// Serve OpenAPI spec as JSON
 async fn openapi_json() -> Response {
-    match serde_yaml::from_str::<serde_json::Value>(OPENAPI_YAML) {
+    match crate::yaml_util::parse_yaml_to_json(OPENAPI_YAML) {
         Ok(mut spec) => {
             if let Some(info) = spec.get_mut("info").and_then(serde_json::Value::as_object_mut) {
                 info.insert(

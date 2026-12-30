@@ -285,6 +285,17 @@ impl AuthManager {
     /// the MD5 arm still pays the dummy recomputation that the other arms get from
     /// their hash.
     pub fn verify_basic(&self, username: &str, password: &str) -> bool {
+        self.verify_basic_with(username, password, None)
+    }
+
+    /// [`Self::verify_basic`] with an optional SQL catalog role credential
+    /// (`role_login_credentials`) for roles created via `CREATE ROLE ... LOGIN PASSWORD`.
+    pub fn verify_basic_with(
+        &self,
+        username: &str,
+        password: &str,
+        role: Option<super::password_store::ScramCredentials>,
+    ) -> bool {
         if self.method == AuthMethod::Md5 {
             // Fixed dummy body used to equalize the MD5 work on the unknown-user /
             // malformed-shadow paths; `is_real` gates the result.
@@ -306,7 +317,19 @@ impl AuthManager {
             // malformed-shadow path, so that path would do strictly less work
             // than a real user — a timing oracle for account existence.
             let matches = constant_time_compare(computed.as_bytes(), body);
-            is_real && matches
+            if is_real {
+                return matches;
+            }
+            if let Some(creds) = role {
+                return creds.verify_password(password);
+            }
+            false
+        } else if self.password_store.is_some() {
+            self.verify_cleartext_with(username, password, role).unwrap_or(false)
+        } else if self.users.contains_key(username) {
+            self.verify_cleartext(username, password).unwrap_or(false)
+        } else if let Some(creds) = role {
+            creds.verify_password(password)
         } else {
             self.verify_cleartext(username, password).unwrap_or(false)
         }
