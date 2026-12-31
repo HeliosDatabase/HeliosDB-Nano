@@ -620,7 +620,7 @@ mod cte_hardening {
     fn a_recursive_cte_with_many_first_terms_repeats_only_the_last() {
         on_a_server_stack(|| {
             let db = setup_db();
-            for count in [3_i64, 64, 65, 70, 300] {
+            for count in [1_i64, 2, 3, 64, 65, 70, 300] {
                 let selects: Vec<String> = (1..=count).map(|n| format!("SELECT {n} AS n")).collect();
                 let values: Vec<String> = (1..=count).map(|n| format!("({n})")).collect();
                 let step = format!("SELECT n + {count} FROM t WHERE n <= {count}");
@@ -646,18 +646,20 @@ mod cte_hardening {
     fn a_recursive_join_with_many_first_terms_finds_each_row_once() {
         on_a_server_stack(|| {
             let db = setup_db();
-            let first: Vec<String> = (101..=170)
-                .map(|id| format!("SELECT {id}"))
-                .chain(std::iter::once("SELECT 1".to_string()))
-                .collect();
-            let sql = format!(
-                "WITH RECURSIVE t(id) AS ({} UNION ALL \
-             SELECT e.id FROM cte_employees e JOIN t ON e.manager_id = t.id) \
-             SELECT id FROM t WHERE id < 100",
-                first.join(" UNION ALL ")
-            );
-            // Alice and the five below her.
-            assert_eq!(count_and_sum(&db, &sql), (6, 21));
+            for count in [1_i64, 2, 3, 64, 65, 70, 300] {
+                let first: Vec<String> = (101..(101 + count - 1))
+                    .map(|id| format!("SELECT {id}"))
+                    .chain(std::iter::once("SELECT 1".to_string()))
+                    .collect();
+                let sql = format!(
+                    "WITH RECURSIVE t(id) AS ({} UNION ALL \
+                 SELECT e.id FROM cte_employees e JOIN t ON e.manager_id = t.id) \
+                 SELECT id FROM t WHERE id < 100",
+                    first.join(" UNION ALL ")
+                );
+                // Alice and the five below her.
+                assert_eq!(count_and_sum(&db, &sql), (6, 21), "{count} first terms");
+            }
         });
     }
 }
