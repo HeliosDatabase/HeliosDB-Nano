@@ -174,7 +174,8 @@ async fn primary_with(pair: &Pair, name: &str, config: &str) -> (Daemon, tokio_p
 /// Spec P3.1 §6: segments under load, the standby's frames, the view, `/health`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_loaded_primary_seals_contiguous_segments_and_its_standby_archives_the_same_frames() {
-    const SMALL: &str = "[replication.archive]\nsegment_max_bytes = \"16KiB\"\nsegment_max_secs = 1\n";
+    const SMALL: &str =
+        "[replication.archive]\nsegment_max_bytes = \"16KiB\"\nsegment_max_secs = 1\ndisk_reserve = \"1MiB\"\n";
     let pair = pair();
     let dir = pair.dir.path().to_path_buf();
     let (primary, client) = primary_with(&pair, "primary", SMALL).await;
@@ -290,8 +291,8 @@ async fn a_loaded_primary_seals_contiguous_segments_and_its_standby_archives_the
 /// segment and archives on, contiguously.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_killed_primary_repairs_its_open_segment_and_archives_on_without_a_gap() {
-    const OPEN: &str = "[replication.archive]\nsegment_max_secs = 3600\n";
-    const SEALING: &str = "[replication.archive]\nsegment_max_secs = 1\n";
+    const OPEN: &str = "[replication.archive]\nsegment_max_secs = 3600\ndisk_reserve = \"1MiB\"\n";
+    const SEALING: &str = "[replication.archive]\nsegment_max_secs = 1\ndisk_reserve = \"1MiB\"\n";
     let pair = pair();
     let archive = pair.dir.path().join("primary.archive");
     let (mut primary, client) = primary_with(&pair, "primary", OPEN).await;
@@ -351,7 +352,7 @@ async fn a_killed_primary_repairs_its_open_segment_and_archives_on_without_a_gap
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_expiring_window_prunes_old_segments_and_tracks_the_effective_window() {
     const EXPIRING: &str =
-        "[replication.archive]\nsegment_max_secs = 1\nrecovery_window = \"2s\"\nprune_interval_secs = 1\n";
+        "[replication.archive]\nsegment_max_secs = 1\nrecovery_window = \"2s\"\nprune_interval_secs = 1\ndisk_reserve = \"1MiB\"\n";
     let pair = pair();
     let archive = pair.dir.path().join("primary.archive");
     let (primary, client) = primary_with(&pair, "primary", EXPIRING).await;
@@ -399,7 +400,7 @@ async fn an_expiring_window_prunes_old_segments_and_tracks_the_effective_window(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tiny_max_bytes_shortens_the_window_once_and_never_slows_writes() {
     const CAPPED: &str = "[replication.archive]\nsegment_max_bytes = \"4KiB\"\nsegment_max_secs = 1\n\
-                          max_bytes = \"8KiB\"\nprune_interval_secs = 1\n";
+                          max_bytes = \"8KiB\"\nprune_interval_secs = 1\ndisk_reserve = \"1MiB\"\n";
     let pair = pair();
     let (primary, client) = primary_with(&pair, "primary", CAPPED).await;
     client
@@ -502,7 +503,7 @@ async fn an_encrypted_dataset_seals_its_segments_and_deep_verify_needs_the_key()
     std::fs::write(&key, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").unwrap();
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     let config = format!(
-        "[encryption]\nenabled = true\nkey_source = {{ File = \"{}\" }}\n[replication.archive]\nsegment_max_secs = 1\n",
+        "[encryption]\nenabled = true\nkey_source = {{ File = \"{}\" }}\n[replication.archive]\nsegment_max_secs = 1\ndisk_reserve = \"1MiB\"\n",
         key.display()
     );
     let (primary, client) = primary_with(&pair, "primary", &config).await;

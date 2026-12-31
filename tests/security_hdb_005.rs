@@ -989,7 +989,13 @@ fn serial_and_identity_round_trip() {
         "INSERT INTO g (v) VALUES ('a'), ('b')",
     ]);
     assert!(rt.script.contains("\"id\" SERIAL PRIMARY KEY"), "{}", rt.script);
-    assert!(rt.script.contains("\"id\" BIGSERIAL PRIMARY KEY"), "{}", rt.script);
+    assert!(
+        rt.script
+            .contains("\"id\" INT8 GENERATED ALWAYS AS IDENTITY PRIMARY KEY"),
+        "{}",
+        rt.script
+    );
+    assert!(rt.script.contains("OVERRIDING SYSTEM VALUE"), "{}", rt.script);
     for table in ["s", "g"] {
         rt.restored
             .execute(&format!("INSERT INTO {table} (v) VALUES ('c')"))

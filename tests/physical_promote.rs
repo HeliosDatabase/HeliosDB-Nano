@@ -65,12 +65,13 @@ use std::time::{Duration, Instant};
 
 /// Every node archives, with segments sealed every second, so the epochs'
 /// runs of segments show up quickly.
-const ARCHIVE: &str = "[replication.archive]\nenabled = true\nsegment_max_secs = 1\n";
+const ARCHIVE: &str =
+    "[replication.archive]\nenabled = true\nsegment_max_secs = 1\ndisk_reserve = \"1MiB\"\n";
 /// Scenario 8's primary: as [`ARCHIVE`], and its logical WAL's checkpoint is
 /// never advanced while it runs (both intervals 0), so every entry after its
 /// last clean close stays ABOVE the redo floor — what a replay at the
 /// promoted store's first open would re-execute.
-const NO_CHECKPOINT_PRIMARY: &str = "[replication.archive]\nenabled = true\nsegment_max_secs = 1\n[storage]\n\
+const NO_CHECKPOINT_PRIMARY: &str = "[replication.archive]\nenabled = true\nsegment_max_secs = 1\ndisk_reserve = \"1MiB\"\n[storage]\n\
                                      wal_checkpoint_interval_entries = 0\nwal_checkpoint_interval_secs = 0\n";
 
 fn cli(args: &[String], env: &[(&str, String)]) -> Output {

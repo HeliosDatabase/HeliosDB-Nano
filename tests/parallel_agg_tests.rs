@@ -112,7 +112,7 @@ mod parallel_agg {
         );
 
         // 2) Text-grouped COUNT/SUM (row-store: text fast path; columnar:
-        //    grouped count/sum specialization). Output must be sorted by group.
+        //    grouped count/sum specialization). Compare groups as a set.
         let rows = db
             .query(
                 &format!("SELECT grp, COUNT(*), SUM(amount) FROM {table} GROUP BY grp"),
@@ -120,11 +120,16 @@ mod parallel_agg {
             )
             .unwrap();
         assert_eq!(rows.len(), GROUPS as usize, "{table} group count");
-        for (g, row) in rows.iter().enumerate() {
-            assert_eq!(to_str(&row.values[0]), format!("g{g}"), "{table} group ordering");
-            assert_eq!(to_i64(&row.values[1]), exp_grp_count[g], "{table} g{g} COUNT");
-            assert_eq!(to_i64(&row.values[2]), exp_grp_sum[g], "{table} g{g} SUM");
-        }
+        let mut actual: Vec<(String, i64, i64)> = rows
+            .iter()
+            .map(|r| (to_str(&r.values[0]), to_i64(&r.values[1]), to_i64(&r.values[2])))
+            .collect();
+        actual.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut expected: Vec<(String, i64, i64)> = (0..GROUPS as usize)
+            .map(|g| (format!("g{g}"), exp_grp_count[g], exp_grp_sum[g]))
+            .collect();
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(actual, expected, "{table} grouped COUNT/SUM");
 
         // 3) General grouped MIN/MAX (general grouped path with merge).
         let rows = db

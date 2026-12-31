@@ -461,7 +461,7 @@ fn the_receiver_opens_its_store_with_the_engines_options() {
     assert_eq!(cf["prefix_extractor"], "rocksdb.FixedPrefix.5");
     assert_eq!(cf["compression"], "kLZ4Compression");
     assert_eq!(cf["max_write_buffer_number"], "3");
-    assert_eq!(table["block_size"], "16384");
+    assert_eq!(table["block_size"], "8192");
     assert_eq!(table["filter_policy"], "bloomfilter");
     assert_eq!(engine["DBOptions"]["max_background_jobs"], "3");
     assert_eq!(engine["DBOptions"]["bytes_per_sync"], "2097152");

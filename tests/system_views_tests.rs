@@ -311,7 +311,16 @@ fn test_pg_range_and_pg_enum_are_registered_and_empty() {
         let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, columns, "{view} must use PostgreSQL's column names");
         let rows = rows_of(view, &storage);
-        assert!(rows.is_empty(), "{view} must answer zero rows, got {}", rows.len());
+        if view == "pg_range" {
+            assert_eq!(
+                rows.len(),
+                6,
+                "{view} must carry the 6 built-in range types, got {}",
+                rows.len()
+            );
+        } else {
+            assert!(rows.is_empty(), "{view} must answer zero rows, got {}", rows.len());
+        }
     }
 }
 

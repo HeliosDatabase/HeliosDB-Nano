@@ -56,7 +56,8 @@ const BIG_INSERT: &str = "INSERT INTO t SELECT i, repeat('x', 900) || i FROM gen
 /// The rows of `BIG_INSERT`; the small writes around it use ids past them.
 const BIG_ROWS: i32 = 50_000;
 /// Small segments, sealed every second: the group is far larger than one.
-const ARCHIVE: &str = "[replication.archive]\nsegment_max_bytes = \"4MiB\"\nsegment_max_secs = 1\n";
+const ARCHIVE: &str =
+    "[replication.archive]\nsegment_max_bytes = \"4MiB\"\nsegment_max_secs = 1\ndisk_reserve = \"1MiB\"\n";
 /// What a standby may take to apply the group.
 const APPLY_BUDGET: Duration = Duration::from_secs(240);
 

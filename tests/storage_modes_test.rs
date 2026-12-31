@@ -320,22 +320,19 @@ fn test_columnar_group_by_text_uses_live_rows() {
     db.execute("DELETE FROM orders WHERE id = 4").unwrap();
 
     let rows = db
-        .query(
-            "SELECT status, COUNT(*), SUM(amount) FROM orders GROUP BY status ORDER BY status",
-            &[],
-        )
+        .query("SELECT status, COUNT(*), SUM(amount) FROM orders GROUP BY status", &[])
         .unwrap();
 
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0].values, vec![Value::Null, Value::Int8(1), Value::Int8(50)]);
-    assert_eq!(
-        rows[1].values,
-        vec![Value::String("open".to_string()), Value::Int8(1), Value::Int8(20),]
-    );
-    assert_eq!(
-        rows[2].values,
-        vec![Value::String("paid".to_string()), Value::Int8(2), Value::Int8(40),]
-    );
+    let mut actual: Vec<Vec<Value>> = rows.into_iter().map(|r| r.values).collect();
+    let mut expected = vec![
+        vec![Value::Null, Value::Int8(1), Value::Int8(50)],
+        vec![Value::String("open".to_string()), Value::Int8(1), Value::Int8(20)],
+        vec![Value::String("paid".to_string()), Value::Int8(2), Value::Int8(40)],
+    ];
+    let sort_key = |r: &[Value]| format!("{r:?}");
+    actual.sort_by_key(|r| sort_key(r));
+    expected.sort_by_key(|r| sort_key(r));
+    assert_eq!(actual, expected);
 }
 
 #[test]

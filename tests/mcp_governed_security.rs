@@ -252,9 +252,13 @@ fn result_cache_is_isolated_by_role_branch_and_row_security() {
     db.execute("GRANT SELECT ON branch_only TO reader_a").unwrap();
 
     db.create_branch("dev_branch").unwrap();
+    let reader_a_sess = db
+        .create_session("reader_a", heliosdb_nano::session::IsolationLevel::ReadCommitted)
+        .unwrap();
     db.with_request_branch_scope("dev_branch", || {
-        db.execute("CREATE TABLE dev_extra (id INT PRIMARY KEY)")?;
-        db.execute("GRANT SELECT ON dev_extra TO reader_a")?;
+        // GRANT is not supported on a branch; create dev_extra owned by reader_a
+        // so branch isolation is checked without calling GRANT on dev_branch.
+        db.execute_for_session(reader_a_sess, "CREATE TABLE dev_extra (id INT PRIMARY KEY)")?;
         Ok(())
     })
     .unwrap();

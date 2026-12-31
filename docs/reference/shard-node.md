@@ -263,7 +263,7 @@ ALTER SHARD REBALANCER DISABLE;  -- Disable periodic background rebalancing
 
 1. Verify all 46 vectors in `docs/reference/shard-node-vectors.json` produce identical canonical bytes, XXH64 hashes, and 14-bit slots.
 2. Ingest the 8 startup `hdb_*` `ParameterStatus` frames and update routing tables when `hdb_shard_map_version`, `hdb_writable`, `hdb_role`, or `hdb_authority_epoch` arrive before `ReadyForQuery`.
-3. Poll `/ready` `identity` to detect fenced, standby, or map-unconfirmed nodes prior to routing writes.
+3. Poll `/ready` `identity` to detect fenced, standby, or map-unconfirmed nodes prior to routing writes. The unauthenticated `/`, `/health`, and `/ready` endpoints expose only the 9 non-secret `identity` fields (`cluster_id`, `shard_id`, `node_id`, `role`, `authority_epoch`, `writable`, `commit_position`, `shard_map_version`, `capabilities`), with no user data, version, or credentials.
 4. Set `hdb.expected_shard_map_version` / `hdb.expected_authority_epoch` on pooled backend sessions when strict fencing is required, refreshing topology on `HD001` or `HD002`.
 5. On `HD001`, parse `DETAIL` (`slot=<u16> shard_map_version=<u64>`, ignoring unknown trailing `key=value` pairs) and retry idempotent reads after refreshing the map.
 6. Set `SET LOCAL hdb.reference_broadcast = on` (and optional `SELECT hdb_reference_expect('t', ver)`) when broadcasting writes to `SHARD REFERENCE` tables.

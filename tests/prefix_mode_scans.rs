@@ -295,12 +295,37 @@ const SITES: &[(&str, &str, usize, Scan)] = &[
         1,
         Scan::TotalOrder,
     ),
-    // Open-time recovery reads two families (`snapshot:`, `vmeta:`) in one pass.
+    // Bounds keep startup proportional to `vmeta:` + `snapshot:` metadata instead
+    // of scanning multi-GB payload prefixes; the IteratorMode::From scan uses
+    // total_order_seek(true) and an upper bound, so no IteratorMode::Start scan remains.
+    // Re-encryption walks the whole keyspace with total_order_seek(true) from Start (or cursor).
     (
-        "src/storage/time_travel.rs",
-        "recover_snapshots_with_policy",
+        "src/storage/engine.rs",
+        "reencrypt_sealed_values_step",
         1,
         Scan::TotalOrder,
+    ),
+    // Encryption status counts sealed frames across the whole keyspace with total_order_seek(true).
+    (
+        "src/storage/engine.rs",
+        "count_on_disk_frames_by_key_id",
+        1,
+        Scan::TotalOrder,
+    ),
+    // Isolated scratch DB ingesting a single legacy v5.3.1-v5.6.0 `hdb_bulk_*.sst`
+    // file (no prefix extractor, total_order_seek(true)) to report table name and row count.
+    (
+        "src/storage/sst_bulk_copy.rs",
+        "inspect_legacy_bulk_sst",
+        1,
+        Scan::OwnStore("isolated scratch DB inspecting a single legacy hdb_bulk_*.sst file"),
+    ),
+    // Unit-test helper over a plain RocksDB store opened without a prefix extractor.
+    (
+        "src/storage/redo_scan.rs",
+        "recovered",
+        1,
+        Scan::OwnStore("test helper opening a plain RocksDB store without a prefix extractor"),
     ),
     // Spec P5.1 §4 step 4b: the promotion writer's reverse walk to the highest
     // retained `wal:entries:` key (both bounds set, total order).
@@ -741,7 +766,7 @@ fn the_scan_reaches_the_known_sites() {
     let (files, all) = scan_src();
     assert!(files > 300, "the walk of src/ found only {files} files");
     for (file, function) in [
-        ("src/storage/time_travel.rs", "recover_snapshots_with_policy"),
+        ("src/storage/sst_bulk_copy.rs", "inspect_legacy_bulk_sst"),
         ("src/replication/physical.rs", "highest_logical_entry"),
         ("src/sync/offline_queue.rs", "drain"),
     ] {

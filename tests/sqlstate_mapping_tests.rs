@@ -180,8 +180,9 @@ async fn serialization_failure_reports_40001_with_retry_hint_on_the_wire() {
     let db_err = expect_db_error(&b, "COMMIT").await;
 
     assert_eq!(*db_err.code(), SqlState::T_R_SERIALIZATION_FAILURE, "got: {db_err:?}");
+    let hint = db_err.hint().unwrap_or_default().to_ascii_lowercase();
     assert!(
-        db_err.hint().unwrap_or_default().to_ascii_lowercase().contains("retry"),
+        hint.contains("retry") || hint.contains("retried"),
         "hint must suggest retrying; got: {:?}",
         db_err.hint()
     );

@@ -1226,7 +1226,8 @@ fn assert_surface_matrix(daemon: &Daemon) {
         );
     }
 
-    // Health is reachable unauthenticated and is status-ONLY.
+    // Health is reachable unauthenticated and carries only `status: "ok"` plus
+    // the 9 non-secret cluster/shard identity fields documented in shard-node.md.
     let health = body_of(daemon, "GET", "/health", None, None);
     assert_eq!(
         health.status,
@@ -1235,11 +1236,38 @@ fn assert_surface_matrix(daemon: &Daemon) {
         daemon.diagnostics()
     );
     let health_json = health.json();
+    let health_obj = health_json
+        .as_object()
+        .unwrap_or_else(|| panic!("health must be a JSON object: {health_json}"));
     assert_eq!(health_json["status"], "ok");
     assert_eq!(
-        health_json.as_object().map(|o| o.len()),
-        Some(1),
-        "health must be status-only, never version/branch data: {health_json}"
+        health_obj.len(),
+        2,
+        "health must contain only status and identity, never version/branch data: {health_json}"
+    );
+    let allowed_identity_keys: std::collections::BTreeSet<&str> = [
+        "cluster_id",
+        "shard_id",
+        "node_id",
+        "role",
+        "authority_epoch",
+        "writable",
+        "commit_position",
+        "shard_map_version",
+        "capabilities",
+    ]
+    .into_iter()
+    .collect();
+    let actual_identity_keys: std::collections::BTreeSet<&str> = health_obj
+        .get("identity")
+        .and_then(|v| v.as_object())
+        .unwrap_or_else(|| panic!("health identity must be an object: {health_json}"))
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        actual_identity_keys, allowed_identity_keys,
+        "health identity must expose only the permitted non-secret fields: {health_json}"
     );
     assert!(
         health_json.get("version").is_none(),

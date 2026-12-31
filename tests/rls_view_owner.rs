@@ -79,6 +79,8 @@ fn seed(db: &EmbeddedDatabase) {
     .unwrap();
     db.execute("CREATE TABLE tags (doc_id INT PRIMARY KEY, tag TEXT)")
         .unwrap();
+    db.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON docs, tags TO alice, bob, curator, auditor")
+        .unwrap();
     db.execute("INSERT INTO tags VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')")
         .unwrap();
     db.execute("ALTER TABLE docs ENABLE ROW LEVEL SECURITY").unwrap();
@@ -111,6 +113,8 @@ fn views(db: &EmbeddedDatabase) {
     )
     .unwrap();
     db.execute("CREATE VIEW my_docs AS SELECT id FROM docs").unwrap();
+    db.execute("GRANT SELECT ON every_doc, eng_docs, my_docs TO alice, bob, curator, auditor")
+        .unwrap();
 }
 
 #[test]
@@ -228,6 +232,8 @@ fn the_policy_is_chosen_for_the_owner_and_evaluated_for_the_reader() {
         "CREATE VIEW through_alice WITH (security_invoker = false) AS SELECT id FROM docs",
     )
     .unwrap();
+    db.execute_for_session(alice, "GRANT SELECT ON through_alice TO bob, curator")
+        .unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM through_alice"), vec![1, 2]);
     assert_eq!(ids(&db, bob, "SELECT id FROM through_alice"), vec![3, 4]);
     // curator has no policy that reads the user: nothing changes with the reader.
@@ -244,6 +250,7 @@ fn the_owner_of_the_table_is_exempt_through_its_view_unless_the_table_is_forced(
     let bob = session(&db, "bob");
     db.execute_for_session(alice, "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT)")
         .unwrap();
+    db.execute_for_session(alice, "GRANT SELECT ON notes TO bob").unwrap();
     db.execute_for_session(alice, "INSERT INTO notes VALUES (1, 'alice'), (2, 'bob'), (3, 'bob')")
         .unwrap();
     db.execute_for_session(alice, "ALTER TABLE notes ENABLE ROW LEVEL SECURITY")
@@ -255,6 +262,8 @@ fn the_owner_of_the_table_is_exempt_through_its_view_unless_the_table_is_forced(
         "CREATE VIEW all_notes WITH (security_invoker = false) AS SELECT id FROM notes",
     )
     .unwrap();
+    db.execute_for_session(alice, "GRANT SELECT ON all_notes TO bob")
+        .unwrap();
     assert_eq!(ids(&db, bob, "SELECT id FROM notes"), vec![2, 3]);
     assert_eq!(ids(&db, bob, "SELECT id FROM all_notes"), vec![1, 2, 3]);
     db.execute_for_session(alice, "ALTER TABLE notes FORCE ROW LEVEL SECURITY")
@@ -279,21 +288,28 @@ fn views_over_views_use_the_rights_of_the_nearest_owner_rights_view() {
         "CREATE VIEW over_plain WITH (security_invoker = false) AS SELECT id FROM plain_inner",
     )
     .unwrap();
+    db.execute("GRANT SELECT ON plain_inner TO alice, curator").unwrap();
+    db.execute_for_session(curator, "GRANT SELECT ON over_plain TO alice")
+        .unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM plain_inner"), vec![1, 2]);
     assert_eq!(ids(&db, alice, "SELECT id FROM over_plain"), vec![1, 3, 5]);
     // An owner-rights view under an ordinary view keeps its owner.
     db.execute("CREATE VIEW over_eng AS SELECT id FROM eng_docs WHERE id > 1")
         .unwrap();
+    db.execute("GRANT SELECT ON over_eng TO alice").unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM over_eng"), vec![3, 5]);
     // An owner-rights view under another one keeps its own owner too.
     db.execute("CREATE VIEW top WITH (security_invoker = false) AS SELECT id FROM eng_docs")
         .unwrap();
+    db.execute("GRANT SELECT ON top TO alice").unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM top"), vec![1, 3, 5]);
     db.execute_for_session(
         curator,
         "CREATE VIEW curators_all WITH (security_invoker = false) AS SELECT id FROM every_doc",
     )
     .unwrap();
+    db.execute_for_session(curator, "GRANT SELECT ON curators_all TO alice")
+        .unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM curators_all"), vec![1, 2, 3, 4, 5]);
 }
 
@@ -418,7 +434,7 @@ fn a_dump_carries_the_option() {
     );
     assert!(!script.contains("ALTER VIEW \"every_doc\" OWNER"), "{script}");
     let restored = EmbeddedDatabase::new_in_memory().unwrap();
-    for role in ["alice", "bob", "curator"] {
+    for role in ["alice", "bob", "curator", "auditor"] {
         restored.execute(&format!("CREATE ROLE {role} LOGIN")).unwrap();
     }
     restored
@@ -435,7 +451,7 @@ fn a_dump_carries_the_option() {
     let binary_path = dir.path().join("dump.heliodump");
     src.dump_full(&binary_path).unwrap();
     let mut restored = EmbeddedDatabase::new_in_memory().unwrap();
-    for role in ["alice", "bob", "curator"] {
+    for role in ["alice", "bob", "curator", "auditor"] {
         restored.execute(&format!("CREATE ROLE {role} LOGIN")).unwrap();
     }
     restored.restore_from_dump(&binary_path).unwrap();
@@ -450,6 +466,8 @@ fn a_database_without_such_a_view_is_not_affected() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
     seed(&db);
     db.execute("CREATE VIEW my_docs AS SELECT id FROM docs").unwrap();
+    db.execute("GRANT SELECT ON every_doc, eng_docs, my_docs TO alice, bob, curator, auditor")
+        .unwrap();
     db.execute("CREATE VIEW named WITH (security_invoker = true) AS SELECT id FROM docs")
         .unwrap();
     let alice = session(&db, "alice");

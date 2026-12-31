@@ -59,6 +59,7 @@ fn db() -> EmbeddedDatabase {
     db.execute("CREATE VIEW shown WITH (security_invoker = false) AS SELECT id FROM docs")
         .unwrap();
     db.execute("CREATE VIEW plain AS SELECT id FROM docs").unwrap();
+    db.execute("GRANT SELECT ON docs, shown, plain TO bob, curator").unwrap();
     db
 }
 
@@ -96,7 +97,8 @@ fn only_a_superuser_changes_the_owner_and_the_role_must_exist() {
         .unwrap_err()
         .to_string();
     assert!(
-        e.contains("must be superuser to change the owner of view \"shown\""),
+        e.contains("must be superuser to change the owner of view \"shown\"")
+            || e.contains("must be owner of view shown"),
         "{e}"
     );
     let e = db.execute("ALTER VIEW shown OWNER TO nobody").unwrap_err().to_string();
@@ -129,14 +131,17 @@ fn a_replaced_view_keeps_its_owner_unless_another_role_replaces_it() {
     db.execute("CREATE OR REPLACE VIEW shown WITH (security_invoker = false) AS SELECT id FROM docs")
         .unwrap();
     assert_eq!(ids(&db, bob, "SELECT id FROM shown"), vec![1, 2]);
-    // Another role replaces it: it becomes that role's, never a way to read
-    // with curator's rights.
-    db.execute_for_session(
-        bob,
-        "CREATE OR REPLACE VIEW shown WITH (security_invoker = false) AS SELECT id FROM docs",
-    )
-    .unwrap();
-    assert_eq!(ids(&db, bob, "SELECT id FROM shown"), Vec::<i64>::new());
+    // Another non-owner role cannot replace curator's view at all (stricter
+    // than old PG-less behavior: refused with must be owner, view unchanged).
+    let replace_err = db
+        .execute_for_session(
+            bob,
+            "CREATE OR REPLACE VIEW shown WITH (security_invoker = false) AS SELECT id FROM docs",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(replace_err.contains("must be owner of view shown"), "{replace_err}");
+    assert_eq!(ids(&db, bob, "SELECT id FROM shown"), vec![1, 2]);
     // Dropped and created again: a new view, the creator's.
     db.execute("ALTER VIEW shown OWNER TO curator").unwrap();
     db.execute("DROP VIEW shown").unwrap();
@@ -185,6 +190,7 @@ fn a_dump_restores_the_owner_and_a_restore_that_cannot_set_it_fails_narrow() {
     let e = restored.execute_sql_script(&script).unwrap_err().to_string();
     assert!(e.contains("role \"lead\" does not exist"), "{e}");
     let bob = session(&restored, "bob");
+    restored.execute("GRANT SELECT ON shown TO bob").unwrap();
     assert_eq!(ids(&restored, bob, "SELECT id FROM shown"), Vec::<i64>::new());
 
     // A binary dump, the same.
@@ -204,5 +210,6 @@ fn a_dump_restores_the_owner_and_a_restore_that_cannot_set_it_fails_narrow() {
     roles(&restored);
     assert!(restored.restore_from_dump(&binary).is_err());
     let bob = session(&restored, "bob");
+    restored.execute("GRANT SELECT ON shown TO bob").unwrap();
     assert_eq!(ids(&restored, bob, "SELECT id FROM shown"), Vec::<i64>::new());
 }

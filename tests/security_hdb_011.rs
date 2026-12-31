@@ -608,14 +608,15 @@ async fn hdb011_pg_range_and_pg_enum_are_empty_not_missing() {
                             WHERE t.oid = 23";
 
     let db = EmbeddedDatabase::new_in_memory().expect("db");
-    assert!(emb(&db, RANGES, 0).is_empty(), "embedded, pg_range must be empty");
+    assert_eq!(emb(&db, RANGES, 0).len(), 6, "embedded, pg_range has 6 built-in ranges");
     assert!(emb(&db, ENUMS, 0).is_empty(), "embedded, pg_enum must be empty");
     assert_eq!(emb(&db, TYPEINFO, 0), vec!["int4".to_string()], "embedded, TYPEINFO");
 
     let (client, _h) = server_client().await;
-    assert!(
-        simple(&client, RANGES, 0).await.is_empty(),
-        "wire, pg_range must be empty"
+    assert_eq!(
+        simple(&client, RANGES, 0).await.len(),
+        6,
+        "wire, pg_range has 6 built-in ranges"
     );
     assert!(
         simple(&client, ENUMS, 0).await.is_empty(),

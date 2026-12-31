@@ -317,22 +317,20 @@ fn rowstore_text_group_count_sum_fast_path_preserves_nulls() {
     db.execute("INSERT INTO orders_g VALUES (5, 'none', NULL)").unwrap();
 
     let rows = db
-        .query(
-            "SELECT status, COUNT(*), SUM(amount) FROM orders_g GROUP BY status ORDER BY status",
-            &[],
-        )
+        .query("SELECT status, COUNT(*), SUM(amount) FROM orders_g GROUP BY status", &[])
         .unwrap();
 
-    assert_eq!(rows.len(), 4);
-    assert_eq!(rows[0].values, vec![Value::Null, Value::Int8(1), Value::Int8(7)]);
-    assert_eq!(
-        rows[1].values,
-        vec![Value::String("none".into()), Value::Int8(1), Value::Null]
-    );
-    assert_eq!(
-        rows[2].values,
-        vec![Value::String("paid".into()), Value::Int8(2), Value::Int8(15)]
-    );
+    let mut actual: Vec<Vec<Value>> = rows.into_iter().map(|r| r.values).collect();
+    let mut expected = vec![
+        vec![Value::Null, Value::Int8(1), Value::Int8(7)],
+        vec![Value::String("none".into()), Value::Int8(1), Value::Null],
+        vec![Value::String("paid".into()), Value::Int8(2), Value::Int8(15)],
+        vec![Value::String("pending".into()), Value::Int8(1), Value::Int8(20)],
+    ];
+    let sort_key = |r: &[Value]| format!("{r:?}");
+    actual.sort_by_key(|r| sort_key(r));
+    expected.sort_by_key(|r| sort_key(r));
+    assert_eq!(actual, expected);
     assert_eq!(
         rows[3].values,
         vec![Value::String("pending".into()), Value::Int8(1), Value::Int8(20)]

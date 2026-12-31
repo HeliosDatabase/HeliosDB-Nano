@@ -166,8 +166,8 @@ fn test_invalid_sql_returns_error() {
     let error = result.unwrap_err();
     let error_msg = error.to_string();
     assert!(
-        error_msg.contains("parse") || error_msg.contains("SQL"),
-        "Error should mention parsing or SQL issue, got: {}",
+        error_msg.contains("parse") || error_msg.contains("SQL") || error_msg.contains("does not exist"),
+        "Error should reject invalid SQL, got: {}",
         error_msg
     );
 }

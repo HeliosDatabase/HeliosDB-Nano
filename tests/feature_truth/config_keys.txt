@@ -48,6 +48,9 @@ compression.level | runtime-config | module not wired to the loaded configuratio
 [no_test_sets_it]
 storage.version_gc_max_per_cycle | runtime-config
 storage.rocksdb_min_write_buffer_number_to_merge | runtime-config
+storage.direct_redo_lgwr | runtime-config
+storage.rocksdb_compaction_rate_limit_mb_sec | runtime-config
+storage.rocksdb_max_subcompactions | runtime-config
 encryption.zke.enabled | backup
 encryption.zke.mode | backup
 encryption.zke.require_key_hash | backup
@@ -55,10 +58,6 @@ encryption.zke.replay_protection | backup
 encryption.zke.nonce_window_secs | backup
 encryption.zke.max_cached_nonces | backup
 server.idle_timeout_secs | sessions-audit
-server.tcp_keepalives_idle | sessions-audit
-server.tcp_keepalives_interval | sessions-audit
-server.tcp_keepalives_count | sessions-audit
-server.max_connections_warn_percent | sessions-audit
 server.copy_max_buffered_rows | pgwire-rest
 server.copy_max_record_bytes | pgwire-rest
 replication.startup_timeout_secs | ha-online

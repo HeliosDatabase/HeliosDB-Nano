@@ -209,7 +209,8 @@ struct Recoverable {
 }
 
 async fn recoverable(config: Option<&str>, rows: i32) -> Recoverable {
-    const SMALL: &str = "[replication.archive]\nsegment_max_bytes = \"16KiB\"\nsegment_max_secs = 1\n";
+    const SMALL: &str =
+        "[replication.archive]\nsegment_max_bytes = \"16KiB\"\nsegment_max_secs = 1\ndisk_reserve = \"1MiB\"\n";
     let pair = pair();
     let dir = pair.dir.path().to_path_buf();
     let config = format!("{}{SMALL}", config.unwrap_or_default());
@@ -536,7 +537,8 @@ async fn an_archive_only_standby_of_a_fresh_directory_says_why_on_its_first_read
 /// feeds with the primary's segments.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_archive_only_standby_follows_a_fed_directory_and_resumes_after_a_gap() {
-    const SMALL: &str = "[replication.archive]\nsegment_max_bytes = \"8KiB\"\nsegment_max_secs = 1\n";
+    const SMALL: &str =
+        "[replication.archive]\nsegment_max_bytes = \"8KiB\"\nsegment_max_secs = 1\ndisk_reserve = \"1MiB\"\n";
     let pair = pair();
     let dir = pair.dir.path().to_path_buf();
     let archive = dir.join("primary.archive");
@@ -681,7 +683,7 @@ async fn a_cascading_standby_serves_a_downstream_standby_the_primarys_history() 
 
     let mut a_args = pair.standby_args.clone();
     a_args.extend(["--replication-port".to_string(), repl_a.to_string()]);
-    let cascade = "[replication.physical]\ncascade = true\n[replication.archive]\nsegment_max_secs = 1\n";
+    let cascade = "[replication.physical]\ncascade = true\n[replication.archive]\nsegment_max_secs = 1\ndisk_reserve = \"1MiB\"\n";
     let standby_a = Daemon::spawn(
         &dir,
         "standby-a",

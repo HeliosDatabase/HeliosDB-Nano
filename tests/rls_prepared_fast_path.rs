@@ -44,6 +44,8 @@ fn db() -> (EmbeddedDatabase, SessionId) {
     db.execute("CREATE ROLE alice LOGIN").unwrap();
     db.execute("CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT)")
         .unwrap();
+    db.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON docs TO alice")
+        .unwrap();
     db.execute("INSERT INTO docs VALUES (1, 'alice'), (2, 'bob')").unwrap();
     let alice = db.create_session("alice", IsolationLevel::ReadCommitted).unwrap();
     db.query_with_columns_for_session(alice, "PREPARE by_id AS SELECT * FROM docs WHERE id = $1")

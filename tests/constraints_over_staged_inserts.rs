@@ -96,13 +96,15 @@ fn after_a_rollback_the_constraint_holds_over_the_committed_rows() {
         ok(&db, family, "INSERT INTO s VALUES (2, 2), (3, 3)");
         ok(&db, family, "ALTER TABLE s ADD CONSTRAINT s_v_key UNIQUE (v)");
         ok(&db, family, "ROLLBACK");
-        // DDL is not transactional: the constraint stays. The rolled-back rows'
-        // keys are free again; the committed row's is taken.
+        // Transactional DDL: ROLLBACK removes the UNIQUE constraint as well as the rows.
         assert_eq!(text_rows(&db, "SELECT id, v FROM s ORDER BY id"), vec![vec!["1", "1"]]);
         ok(&db, family, "INSERT INTO s VALUES (2, 2)");
         ok(&db, family, "INSERT INTO s VALUES (3, 3)");
-        let message = refused(&db, family, "INSERT INTO s VALUES (4, 1)");
-        assert!(is_duplicate(&message), "{family:?}: {message}");
+        ok(&db, family, "INSERT INTO s VALUES (4, 1)");
+        assert_eq!(text_rows(&db, "SELECT count(*) FROM s WHERE v = 1"), vec![vec!["2"]]);
+        // Re-adding UNIQUE after committed duplicates fails; non-overlapping table accepts it.
+        ok(&db, family, "DELETE FROM s WHERE id = 4");
+        ok(&db, family, "ALTER TABLE s ADD CONSTRAINT s_v_key UNIQUE (v)");
         let message = refused(&db, family, "INSERT INTO s VALUES (5, 2)");
         assert!(is_duplicate(&message), "{family:?}: {message}");
         assert_eq!(text_rows(&db, "SELECT id FROM s WHERE v = 2"), vec![vec!["2"]]);
@@ -167,9 +169,18 @@ fn what_is_still_refused() {
                 let _ = run(&db, family, "ROLLBACK");
             }
         }
+        // ADD CONSTRAINT PRIMARY KEY now succeeds over inserted rows (and enforces PK).
+        {
+            let db = seeded();
+            ok(&db, family, "BEGIN");
+            ok(&db, family, "INSERT INTO s VALUES (2, 2)");
+            ok(&db, family, "ALTER TABLE s ADD CONSTRAINT s_pk PRIMARY KEY (id)");
+            let dup = refused(&db, family, "INSERT INTO s VALUES (2, 9)");
+            assert!(is_duplicate(&dup), "{family:?}: {dup}");
+            let _ = run(&db, family, "ROLLBACK");
+        }
         // The other constraint forms, over inserted rows.
         for statement in [
-            "ALTER TABLE s ADD CONSTRAINT s_pk PRIMARY KEY (id)",
             "ALTER TABLE s ADD COLUMN u INT UNIQUE DEFAULT 5",
             "ALTER TABLE s ADD COLUMN c INT DEFAULT -1 CHECK (c > 0)",
         ] {

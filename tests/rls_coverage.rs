@@ -68,6 +68,8 @@ fn db() -> (EmbeddedDatabase, SessionId, SessionId) {
     db.execute("CREATE INDEX docs_dept ON docs (dept)").unwrap();
     db.execute("CREATE TABLE tags (doc_id INT PRIMARY KEY, tag TEXT)")
         .unwrap();
+    db.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON docs, tags TO alice, bob")
+        .unwrap();
     db.execute("INSERT INTO tags VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')")
         .unwrap();
     db.execute("ALTER TABLE docs ENABLE ROW LEVEL SECURITY").unwrap();
@@ -252,6 +254,8 @@ fn insert_select_reads_only_visible_rows() {
     let (db, alice, bob) = db();
     db.execute("CREATE TABLE copy_text (id INT PRIMARY KEY)").unwrap();
     db.execute("CREATE TABLE copy_params (id INT PRIMARY KEY)").unwrap();
+    db.execute("GRANT SELECT, INSERT ON copy_text, copy_params TO alice, bob")
+        .unwrap();
     assert_eq!(
         db.execute_for_session(alice, "INSERT INTO copy_text SELECT id FROM docs")
             .unwrap(),
@@ -415,6 +419,8 @@ fn a_read_inside_a_transaction_is_filtered() {
 fn foreign_key_checks_are_not_subject_to_policies() {
     let (db, alice, _) = db();
     db.execute("CREATE TABLE refs (id INT PRIMARY KEY, doc_id INT REFERENCES docs(id))")
+        .unwrap();
+    db.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON refs TO alice, bob")
         .unwrap();
     // Row 3 exists but alice cannot see it: the reference is still valid …
     db.execute_for_session(alice, "INSERT INTO refs VALUES (1, 3)").unwrap();

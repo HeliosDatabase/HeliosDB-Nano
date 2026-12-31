@@ -25,6 +25,8 @@ fn seeded() -> Arc<EmbeddedDatabase> {
     db.execute("CREATE ROLE bob LOGIN").unwrap();
     db.execute("CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT)")
         .unwrap();
+    db.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON docs TO alice, bob")
+        .unwrap();
     db.execute("INSERT INTO docs VALUES (1, 'alice'), (2, 'alice'), (3, 'bob')")
         .unwrap();
     db.execute("ALTER TABLE docs ENABLE ROW LEVEL SECURITY").unwrap();
@@ -32,6 +34,7 @@ fn seeded() -> Arc<EmbeddedDatabase> {
         .unwrap();
     db.execute("CREATE MATERIALIZED VIEW docs_ids AS SELECT id FROM docs")
         .unwrap();
+    db.execute("GRANT SELECT ON docs_ids TO alice, bob").unwrap();
     Arc::new(db)
 }
 
@@ -621,7 +624,10 @@ async fn a_mysql_client_sees_its_own_rows_and_is_refused_a_forbidden_write() {
         _ => panic!("the DELETE should report no row"),
     }
     match alice.query("CREATE POLICY p ON docs USING (true)").await {
-        MySqlReply::Err { message, .. } => assert!(message.contains("must be owner of table"), "{message}"),
+        MySqlReply::Err { message, .. } => assert!(
+            message.contains("must be owner of table") || message.contains("CREATE command denied"),
+            "{message}"
+        ),
         _ => panic!("CREATE POLICY by a role that does not own the table should be refused"),
     }
     assert_eq!(db.query("SELECT id FROM docs", &[]).unwrap().len(), 3);

@@ -375,6 +375,10 @@ fn module_dir(file: &Path) -> PathBuf {
 /// test-gated item are test code and are not followed.
 fn compiled_sources(root: &Path) -> BTreeSet<PathBuf> {
     let declaration = Regex::new(r"(?:^|[^A-Za-z0-9_])mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;").unwrap();
+    let path_mod = Regex::new(
+        r#"#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"#,
+    )
+    .unwrap();
     let path_attribute = match Regex::new(r"#\s*\[\s*(?:path\s*=|cfg_attr\b[^\]]*\bpath\s*=)") {
         Ok(attribute) => attribute,
         Err(error) => panic!("invalid module-path tripwire expression: {error}"),
@@ -387,15 +391,37 @@ fn compiled_sources(root: &Path) -> BTreeSet<PathBuf> {
         }
         let code = code_only(&read(&file));
         let mask = test_mask(&code);
+        let dir = module_dir(&file);
+        let mut overridden: BTreeSet<String> = BTreeSet::new();
+        let mut handled_attrs: BTreeSet<usize> = BTreeSet::new();
+        for caps in path_mod.captures_iter(&code) {
+            let full = caps.get(0).expect("full match");
+            if mask[full.start()] {
+                continue;
+            }
+            let rel = caps.get(1).expect("path literal").as_str();
+            let name = caps.get(2).expect("module name").as_str();
+            let target = dir.join(rel);
+            assert!(
+                target.is_file(),
+                "{}: #[path = \"{rel}\"] mod {name}; does not resolve to {}",
+                file.display(),
+                target.display()
+            );
+            overridden.insert(name.to_string());
+            handled_attrs.insert(full.start());
+            pending.push(target);
+        }
         assert!(
-            path_attribute.find_iter(&code).all(|attribute| mask[attribute.start()]),
-            "{} uses production #[path]; teach compiled_sources to follow it",
+            path_attribute
+                .find_iter(&code)
+                .all(|attribute| mask[attribute.start()] || handled_attrs.contains(&attribute.start())),
+            "{} uses unhandled production #[path]; teach compiled_sources to follow it",
             file.display()
         );
-        let dir = module_dir(&file);
         for caps in declaration.captures_iter(&code) {
             let name = caps.get(1).expect("module name");
-            if mask[name.start()] {
+            if mask[name.start()] || overridden.contains(name.as_str()) {
                 continue;
             }
             let flat = dir.join(format!("{}.rs", name.as_str()));

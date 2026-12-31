@@ -314,7 +314,9 @@ fn validate_intent_filename(filename: &str) -> Result<()> {
         filename.starts_with(STAGED_BULK_SST_PREFIX) || filename.starts_with(LEGACY_BULK_SST_PREFIX);
     if filename.is_empty()
         || !valid_prefix
-        || !filename.ends_with(".sst")
+        || !Path::new(filename)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sst"))
         || filename.contains('/')
         || filename.contains('\\')
         || filename.contains("..")
@@ -510,11 +512,11 @@ pub fn recover_pending_sst_ingests(db: &rocksdb::DB, stage_dir: &Path, gate: &su
 }
 
 #[cfg(test)]
-pub(crate) mod fault_hooks {
+pub mod fault_hooks {
     use std::cell::RefCell;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum Site {
+    pub enum Site {
         BeforeBatchWrite,
         AfterBatchBeforeIngest,
         AfterIngestBeforeClear,
@@ -524,7 +526,7 @@ pub(crate) mod fault_hooks {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum Action {
+    pub enum Action {
         Abort,
         Error(&'static str),
     }
@@ -533,19 +535,19 @@ pub(crate) mod fault_hooks {
         static ARMED: RefCell<Option<(Site, Action)>> = const { RefCell::new(None) };
     }
 
-    pub(crate) fn arm(site: Site, action: Action) {
+    pub fn arm(site: Site, action: Action) {
         ARMED.with(|cell| {
             *cell.borrow_mut() = Some((site, action));
         });
     }
 
-    pub(crate) fn clear() {
+    pub fn clear() {
         ARMED.with(|cell| {
             *cell.borrow_mut() = None;
         });
     }
 
-    pub(crate) fn run(site: Site) -> crate::Result<()> {
+    pub fn run(site: Site) -> crate::Result<()> {
         let action = ARMED.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.as_ref().is_some_and(|(s, _)| *s == site) {

@@ -11670,6 +11670,35 @@ mod tests {
         )
         .await;
         let normal = client();
+        let allowed_identity_keys: std::collections::BTreeSet<&str> = [
+            "cluster_id",
+            "shard_id",
+            "node_id",
+            "role",
+            "authority_epoch",
+            "writable",
+            "commit_position",
+            "shard_map_version",
+            "capabilities",
+        ]
+        .into_iter()
+        .collect();
+        let assert_health_body = |body: &Value, label: &str| {
+            let obj = body
+                .as_object()
+                .unwrap_or_else(|| panic!("{label} must be a JSON object: {body}"));
+            assert_eq!(obj.len(), 2, "{label} must contain only status and identity: {body}");
+            assert_eq!(obj.get("status"), Some(&Value::String("ok".to_string())), "{label}");
+            let identity = obj
+                .get("identity")
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| panic!("{label} identity must be an object: {body}"));
+            let actual_keys: std::collections::BTreeSet<&str> = identity.keys().map(String::as_str).collect();
+            assert_eq!(
+                actual_keys, allowed_identity_keys,
+                "{label} identity must expose exactly the permitted non-secret fields: {body}"
+            );
+        };
         for path in ["/", "/health"] {
             let response = normal.get(format!("http://{address}{path}")).send().await.unwrap();
             assert_eq!(
@@ -11678,11 +11707,7 @@ mod tests {
                 "normal {path} must answer 200"
             );
             let body: Value = response.json().await.unwrap();
-            assert_eq!(
-                body,
-                serde_json::json!({ "status": "ok" }),
-                "normal {path} must be the fixed public status body"
-            );
+            assert_health_body(&body, &format!("normal {path}"));
         }
         assert_eq!(
             normal
@@ -11734,11 +11759,7 @@ mod tests {
                 "health_only {path} must answer 200"
             );
             let body: Value = response.json().await.unwrap();
-            assert_eq!(
-                body,
-                serde_json::json!({ "status": "ok" }),
-                "health_only {path} must be the fixed public status body"
-            );
+            assert_health_body(&body, &format!("health_only {path}"));
         }
         let version_url = format!("http://{address}/version");
         assert_eq!(

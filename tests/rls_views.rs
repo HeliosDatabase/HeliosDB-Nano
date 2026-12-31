@@ -74,6 +74,8 @@ fn db() -> (EmbeddedDatabase, SessionId, SessionId) {
     .unwrap();
     db.execute("CREATE TABLE tags (doc_id INT PRIMARY KEY, tag TEXT)")
         .unwrap();
+    db.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON docs, tags TO alice, bob, auditor")
+        .unwrap();
     db.execute("INSERT INTO tags VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')")
         .unwrap();
     db.execute("ALTER TABLE docs ENABLE ROW LEVEL SECURITY").unwrap();
@@ -97,6 +99,8 @@ fn a_view_is_read_with_the_readers_rights() {
     db.execute("CREATE VIEW tagged AS SELECT d.id, t.tag FROM docs d JOIN tags t ON t.doc_id = d.id")
         .unwrap();
     db.execute("CREATE VIEW doc_count AS SELECT count(*) AS n FROM docs")
+        .unwrap();
+    db.execute("GRANT SELECT ON all_docs, eng_docs, tagged, doc_count TO alice, bob, auditor")
         .unwrap();
     // The view does not carry the policy's column, and is still filtered.
     assert_eq!(ids(&db, alice, "SELECT id FROM all_docs"), vec![1, 2]);
@@ -127,11 +131,13 @@ fn security_invoker_is_the_name_of_that_behaviour() {
     let (db, alice, _) = db();
     db.execute("CREATE VIEW v_on WITH (security_invoker = true) AS SELECT id FROM docs")
         .unwrap();
+    db.execute("GRANT SELECT ON v_on TO alice, bob, auditor").unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM v_on"), vec![1, 2]);
     // The owner's-rights form (`tests/rls_view_owner.rs`): this view belongs
     // to the bootstrap superuser, who is exempt.
     db.execute("CREATE VIEW v_off WITH (security_invoker = false) AS SELECT id FROM docs")
         .unwrap();
+    db.execute("GRANT SELECT ON v_off TO alice, bob, auditor").unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM v_off"), vec![1, 2, 3, 4, 5]);
     let e = db
         .execute("CREATE VIEW v_bad WITH (security_invoker = maybe) AS SELECT id FROM docs")
@@ -152,6 +158,8 @@ fn a_materialized_view_that_keeps_the_policy_column_is_filtered() {
     db.execute("CREATE MATERIALIZED VIEW mv_filtered AS SELECT id, owner, dept FROM docs WHERE dept = 'eng'")
         .unwrap();
     db.execute("CREATE MATERIALIZED VIEW mv_star AS SELECT * FROM docs")
+        .unwrap();
+    db.execute("GRANT SELECT ON mv_plain, mv_filtered, mv_star TO alice, bob, auditor")
         .unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM mv_plain"), vec![1, 2]);
     assert_eq!(ids(&db, bob, "SELECT id FROM mv_plain"), vec![3, 4]);
@@ -188,6 +196,8 @@ fn a_grouped_materialized_view_is_filtered_when_the_column_is_a_grouping_key() {
         "CREATE MATERIALIZED VIEW per_owner_dept AS SELECT owner, dept, count(*) AS n FROM docs GROUP BY owner, dept",
     )
     .unwrap();
+    db.execute("GRANT SELECT ON per_owner, per_owner_dept TO alice, bob, auditor")
+        .unwrap();
     assert_eq!(ids(&db, alice, "SELECT n FROM per_owner_dept"), vec![1, 1]);
 }
 
@@ -198,6 +208,7 @@ fn a_materialized_view_over_an_inner_join_is_filtered() {
         "CREATE MATERIALIZED VIEW tagged AS SELECT d.id, d.owner, t.tag FROM docs d JOIN tags t ON t.doc_id = d.id",
     )
     .unwrap();
+    db.execute("GRANT SELECT ON tagged TO alice, bob, auditor").unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM tagged"), vec![1, 2]);
 }
 
@@ -208,8 +219,12 @@ fn a_materialized_view_over_a_materialized_view_is_filtered() {
         .unwrap();
     db.execute("CREATE MATERIALIZED VIEW level2 AS SELECT id, owner FROM level1 WHERE dept = 'eng'")
         .unwrap();
+    db.execute("GRANT SELECT ON level1, level2 TO alice, bob, auditor")
+        .unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM level2"), vec![1]);
     db.execute("CREATE MATERIALIZED VIEW level2_lost AS SELECT id FROM level1")
+        .unwrap();
+    db.execute("GRANT SELECT ON level2_lost TO alice, bob, auditor")
         .unwrap();
     let e = refusal(&db, alice, "SELECT id FROM level2_lost");
     assert!(e.contains("level2_lost") && e.contains("\"owner\""), "{e}");
@@ -220,6 +235,7 @@ fn default_deny_and_role_specific_policies_reach_a_materialized_view() {
     let (db, alice, bob) = db();
     db.execute("CREATE MATERIALIZED VIEW mv AS SELECT id, owner, dept FROM docs")
         .unwrap();
+    db.execute("GRANT SELECT ON mv TO alice, bob, auditor").unwrap();
     db.execute("DROP POLICY own ON docs").unwrap();
     // Enabled, no policy: nothing, as on the table.
     assert_eq!(ids(&db, alice, "SELECT id FROM mv"), Vec::<i64>::new());
@@ -249,6 +265,7 @@ fn the_owner_of_the_base_table_reads_the_materialized_view_unfiltered() {
         .unwrap();
     db.execute("CREATE MATERIALIZED VIEW lost AS SELECT id FROM docs")
         .unwrap();
+    db.execute("GRANT SELECT ON lost TO alice, bob").unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM lost"), vec![1, 2]);
     assert!(refusal(&db, bob, "SELECT id FROM lost").contains("row-level security"));
 }
@@ -263,6 +280,7 @@ fn refused(definition: &str) -> String {
     let (db, alice, _) = db();
     db.execute(&format!("CREATE MATERIALIZED VIEW mv AS {definition}"))
         .unwrap_or_else(|e| panic!("{definition}: {e}"));
+    db.execute("GRANT SELECT ON mv TO alice, bob, auditor").unwrap();
     let e = refusal(&db, alice, "SELECT * FROM mv");
     // Always the same frame: the view, the table, the policy.
     assert!(
@@ -425,6 +443,8 @@ fn a_window_partitioned_by_the_column_a_distinct_and_a_sort_are_accepted() {
     assert_eq!(ids(&db, alice, "SELECT count(*) FROM owner_depts"), vec![2]);
     db.execute("CREATE MATERIALIZED VIEW sorted AS SELECT id, owner FROM docs ORDER BY id DESC")
         .unwrap();
+    db.execute("GRANT SELECT ON ranked, owner_depts, sorted TO alice, bob, auditor")
+        .unwrap();
     assert_eq!(ids(&db, bob, "SELECT id FROM sorted"), vec![3, 4]);
 }
 
@@ -436,6 +456,8 @@ fn a_union_all_of_branches_that_each_keep_the_column_is_accepted() {
          SELECT id, owner FROM docs WHERE dept = 'eng' UNION ALL SELECT id, owner FROM docs WHERE dept = 'ops'",
     )
     .unwrap();
+    db.execute("GRANT SELECT ON both_depts TO alice, bob, auditor")
+        .unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM both_depts"), vec![1, 2]);
 }
 
@@ -444,10 +466,17 @@ fn a_refresh_keeps_the_stored_rows_complete_and_the_reads_filtered() {
     let (db, alice, bob) = db();
     db.execute("CREATE MATERIALIZED VIEW mv AS SELECT id, owner FROM docs")
         .unwrap();
+    db.execute("GRANT SELECT ON mv TO alice, bob, auditor").unwrap();
     db.execute("INSERT INTO docs VALUES (6, 'alice', 'eng'), (7, 'bob', 'eng')")
         .unwrap();
-    // Refreshed by a subject role: the stored rows are still all rows.
-    db.execute_for_session(alice, "REFRESH MATERIALIZED VIEW mv").unwrap();
+    // Refreshed by the owner: non-owner alice is refused REFRESH (must be owner),
+    // and the stored rows are still all rows while reads stay filtered.
+    let err = db
+        .execute_for_session(alice, "REFRESH MATERIALIZED VIEW mv")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("must be owner of materialized view mv"), "{err}");
+    db.execute("REFRESH MATERIALIZED VIEW mv").unwrap();
     assert_eq!(db.query("SELECT id FROM mv", &[]).unwrap().len(), 7);
     assert_eq!(ids(&db, alice, "SELECT id FROM mv"), vec![1, 2, 6]);
     assert_eq!(ids(&db, bob, "SELECT id FROM mv"), vec![3, 4, 7]);

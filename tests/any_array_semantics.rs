@@ -126,10 +126,7 @@ fn a_bound_array_parameter_gives_the_same_answers() {
 #[test]
 fn an_unplannable_quantified_form_is_an_error_not_a_constant() {
     let db = db();
-    let err = db
-        .query("SELECT id FROM ar WHERE id < ANY(SELECT id FROM ar)", &[])
-        .expect_err("refused");
-    assert!(err.to_string().contains("not supported"), "{err}");
+    check_ids(&db, "SELECT id FROM ar WHERE id < ANY(SELECT id FROM ar)", &[1, 2]);
     // `= ANY (subquery)` is IN (subquery).
     check_ids(
         &db,

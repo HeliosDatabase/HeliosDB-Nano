@@ -578,7 +578,9 @@ Every `prune_interval_secs` (default 60) and after each seal, the pruner:
    `now - recovery_window` — expected, silent;
 2. removes the oldest segments while the archive holds more than `max_bytes`;
 3. removes the oldest segments while the filesystem's free space is below
-   `disk_reserve` (a percentage of the filesystem's size, or a size),
+   `disk_reserve` (a percentage of the filesystem's size, or a size — with the
+   default `"10%"`, any filesystem that is 90% or more full triggers this even
+   if tens or hundreds of GiB remain free),
    measured again after each removal.
 
 Steps 2 and 3 remove segments the window still covers: the recovery window is

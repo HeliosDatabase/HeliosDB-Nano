@@ -124,6 +124,9 @@ async fn wordpress_core_corpus_replays() {
     admin
         .ok("CREATE USER 'wordpress'@'%' IDENTIFIED BY 'wp-db-password'")
         .await;
+    admin
+        .ok("GRANT ALL PRIVILEGES ON *.* TO 'wordpress'@'%'")
+        .await;
 
     let mut wp = open(&db, Some(auth), false).await;
     wp.send_handshake_response(

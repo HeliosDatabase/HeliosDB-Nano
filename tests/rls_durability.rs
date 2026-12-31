@@ -186,6 +186,7 @@ fn sql_policies_and_the_table_switches_survive_a_restart() {
         db.execute("CREATE ROLE bob LOGIN").unwrap();
         db.execute("CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT, body TEXT)")
             .unwrap();
+        db.execute("GRANT SELECT, INSERT ON notes TO alice, bob").unwrap();
         db.execute("INSERT INTO notes VALUES (1, 'alice', 'a'), (2, 'bob', 'b'), (3, 'bob', 'c')")
             .unwrap();
         db.execute("ALTER TABLE notes ENABLE ROW LEVEL SECURITY").unwrap();

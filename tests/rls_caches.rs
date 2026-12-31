@@ -49,6 +49,8 @@ fn db() -> EmbeddedDatabase {
     db.execute("CREATE ROLE auditor BYPASSRLS LOGIN").unwrap();
     db.execute("CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT)")
         .unwrap();
+    db.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON docs TO alice, bob, auditor")
+        .unwrap();
     db.execute("INSERT INTO docs VALUES (1, 'alice'), (2, 'alice'), (3, 'bob')")
         .unwrap();
     db.execute("ALTER TABLE docs ENABLE ROW LEVEL SECURITY").unwrap();

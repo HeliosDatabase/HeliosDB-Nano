@@ -423,21 +423,27 @@ fn a_function_uses_control_flow_and_loops() {
 fn recursion_is_bounded_by_udf_max_call_depth() {
     let mut config = Config::in_memory();
     config.session.udf_max_call_depth = 8;
-    let db = EmbeddedDatabase::with_config(config).unwrap();
-    run(
-        &db,
-        "CREATE FUNCTION f_core_fact(n INT) RETURNS INT LANGUAGE plpgsql AS $$
-         BEGIN
-           IF $n <= 1 THEN RETURN 1; END IF;
-           RETURN $n * f_core_fact($n - 1);
-         END $$",
-    );
-    let v = db.query("SELECT f_core_fact(5)", &[]).unwrap();
-    assert_eq!(as_i64(&v[0].values[0]), 120);
-    let err = db
-        .query("SELECT f_core_fact(50)", &[])
-        .expect_err("too deep")
-        .to_string();
+    let err = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let db = EmbeddedDatabase::with_config(config).unwrap();
+            run(
+                &db,
+                "CREATE FUNCTION f_core_fact(n INT) RETURNS INT LANGUAGE plpgsql AS $$
+                 BEGIN
+                   IF $n <= 1 THEN RETURN 1; END IF;
+                   RETURN $n * f_core_fact($n - 1);
+                 END $$",
+            );
+            let v = db.query("SELECT f_core_fact(5)", &[]).unwrap();
+            assert_eq!(as_i64(&v[0].values[0]), 120);
+            db.query("SELECT f_core_fact(50)", &[])
+                .expect_err("too deep")
+                .to_string()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
     assert!(err.contains("depth limit (8)"), "got: {err}");
 }
 
