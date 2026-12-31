@@ -265,6 +265,28 @@ pub(crate) fn moved(storage: &StorageEngine, old: &str, new: &str) -> Result<()>
     Ok(())
 }
 
+/// Update `meta:viewsec:` owner references when a role is renamed.
+pub(crate) fn rename_role(storage: &StorageEngine, old: &str, new: &str) -> Result<()> {
+    let mut updates = Vec::new();
+    for (name, bytes) in storage.meta_blobs_with_prefix(VIEW_PREFIX)? {
+        let mut record = decode(&name, &bytes)?;
+        if record.owner.as_deref() == Some(old) {
+            record.owner = Some(new.to_string());
+            updates.push((view_key(&name), encode(&record)?));
+        }
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let mut ddl = crate::storage::DdlBatch::new(storage);
+    for (key, encoded) in updates {
+        ddl.put(key, &encoded)?;
+    }
+    ddl.on_commit_engine(|s| s.bump_schema_generation());
+    ddl.commit()?.wait_replicated();
+    Ok(())
+}
+
 /// Whose rights a view's tables are read with.
 enum Rights {
     /// The reader's (`security_invoker = true`, the default).

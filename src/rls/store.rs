@@ -246,13 +246,11 @@ impl PolicyStore {
 
         struct Parts {
             security: TableSecurity,
-            owner: Option<String>,
             policies: Vec<Arc<PolicyRecord>>,
         }
         fn part<'a>(parts: &'a mut HashMap<String, Parts>, table: &str) -> &'a mut Parts {
             parts.entry(table.to_string()).or_insert_with(|| Parts {
                 security: TableSecurity::default(),
-                owner: None,
                 policies: Vec::new(),
             })
         }
@@ -281,25 +279,15 @@ impl PolicyStore {
             policy.table.clone_from(&table);
             part(&mut parts, &table).policies.push(Arc::new(policy));
         }
-        for (suffix, bytes) in storage.meta_blobs_with_prefix(OWNER_PREFIX)? {
-            let Some(table) = record::parse_incarnation(&suffix).and_then(|i| by_incarnation.get(&i)) else {
-                continue;
-            };
-            if let Some(found) = parts.get_mut(table) {
-                found.owner = Some(String::from_utf8_lossy(&bytes).into_owned());
-            }
-        }
+        let priv_snapshot = crate::privileges::catalog::snapshot(storage)?;
         let mut tables = HashMap::with_capacity(parts.len());
         for (name, mut found) in parts {
+            let owner_name = priv_snapshot.owner_of(crate::privileges::catalog::TABLE, &name);
+            let owner = (!is_bootstrap_superuser(owner_name)).then(|| owner_name.to_string());
             found.policies.sort_by(|a, b| a.name.cmp(&b.name));
             tables.insert(
                 name.clone(),
-                Arc::new(TableEntry::with_parts(
-                    &name,
-                    found.security,
-                    found.owner,
-                    found.policies,
-                )),
+                Arc::new(TableEntry::with_parts(&name, found.security, owner, found.policies)),
             );
         }
         let materialized_views = storage.mv_catalog().list_views()?.into_iter().collect();
@@ -554,16 +542,12 @@ pub(crate) fn read_tables(storage: &StorageEngine) -> Result<HashMap<String, Arc
     Ok(PolicyStore::load(storage)?.tables)
 }
 
-/// The role that owns `table`: its recorded creator, `None` for the bootstrap
-/// superuser. (The merge point with the ownership catalog of the privilege
-/// gate.)
+/// The role that owns `table`, read from the privilege catalog (single source
+/// of truth); `None` for the bootstrap superuser.
 pub(crate) fn table_owner(storage: &StorageEngine, table: &str) -> Result<Option<String>> {
-    let Some(incarnation) = storage.catalog().main_table_incarnation(table)? else {
-        return Ok(None);
-    };
-    Ok(storage
-        .get(&record::owner_key(incarnation))?
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+    let priv_snapshot = crate::privileges::catalog::snapshot(storage)?;
+    let owner = priv_snapshot.owner_of(crate::privileges::catalog::TABLE, table);
+    Ok((!is_bootstrap_superuser(owner)).then(|| owner.to_string()))
 }
 
 /// The role the running statement acts as for row-level security.

@@ -1249,13 +1249,8 @@ impl<'a> Catalog<'a> {
         );
         ddl.put(Self::table_counter_key(table_name), &counter_value)?;
         ddl.put(Self::table_incarnation_key(table_name), &incarnation_value)?;
-        // 5.0: the creating role owns the table (`rls::store`); no record means
-        // the bootstrap superuser.
-        if let Some(owner) =
-            crate::rls::store::creating_role().filter(|_| !crate::sql::temp_tables::is_temp_key(table_name))
-        {
-            ddl.put(crate::rls::record::owner_key(incarnation), owner.as_bytes())?;
-        }
+        // Table ownership is stored solely in the privilege catalog (`meta:acl:owner:`)
+        // by `privileges::ownership::settle`; RLS reads from that single source.
         if !ddl.is_journalled() {
             let history = Self::history_purge_lock(table_name);
             self.purge_version_history_locked(table_name)?;

@@ -1682,8 +1682,18 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
             }
         }
 
+        let mut wrote_post_schema = false;
         for (k, v) in &objects.post_schema_records {
+            // Table ownership comes solely from the privilege catalog (`meta:acl:owner:`);
+            // never restore legacy `meta:relowner:{old_id}` records.
+            if k.starts_with(b"meta:relowner:") {
+                continue;
+            }
             self.storage.put(k, v)?;
+            wrote_post_schema = true;
+        }
+        if wrote_post_schema {
+            self.storage.bump_schema_generation();
         }
         if objects
             .post_schema_records

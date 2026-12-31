@@ -1627,7 +1627,8 @@ fn exec_rename_role(storage: &StorageEngine, name: &str, new_name: &str) -> Resu
     record.name = new_name.to_string();
     catalog.save_role_with_limits(&record, &limits)?;
     catalog.delete_role(name)?;
-    catalog::rename_role_references(&catalog, name, new_name)
+    catalog::rename_role_references(&catalog, name, new_name)?;
+    crate::rls::view::rename_role(storage, name, new_name)
 }
 
 fn parse_limit_raw_value(cursor: &mut Cursor) -> Result<String> {
