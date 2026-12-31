@@ -483,6 +483,131 @@ pub fn invalidate_cache_on(engine: &StorageEngine, name: &str) {
     namespace_of(engine).store.lock().remove(name);
 }
 
+/// Remove `name` from `engine`'s runtime cache AND exhaust the evicted runtime's
+/// block (`next` parked past `block_end`) with a monotonic CAS loop so any
+/// concurrent lock-free fast-path `nextval` already holding that `Arc` is forced
+/// into the refill path, observes `!runtime_is_current`, and reloads the newly
+/// persisted durable state.
+pub(crate) fn exhaust_and_invalidate_cache_on(engine: &StorageEngine, name: &str) {
+    let evicted = namespace_of(engine).store.lock().remove(name);
+    let Some(rt) = evicted else {
+        return;
+    };
+    if rt.increment == 0 {
+        return;
+    }
+    // Safe because the caller holds `mutation_owner` and `rt` has already been
+    // removed from `ns.store`, so no thread can ever refill `rt` (`runtime_is_current`
+    // returns `false` before `block_end` is read). Flipping `block_end` to the empty
+    // sentinel closes `end == i64::MAX` / `i64::MIN` so even an in-flight lock-free
+    // fast-path thread holding `Arc<SeqRuntime>` observes `!in_block` and reloads.
+    let (empty_end, parked) = if rt.increment > 0 {
+        (i64::MIN, i64::MAX)
+    } else {
+        (i64::MAX, i64::MIN)
+    };
+    rt.block_end.store(empty_end, Ordering::Release);
+    loop {
+        let cur = rt.next.load(Ordering::Acquire);
+        if cur == parked {
+            break;
+        }
+        if rt
+            .next
+            .compare_exchange(cur, parked, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break;
+        }
+    }
+}
+
+/// Advance the live cached runtime's `next` pointer monotonically past
+/// `merged_extreme` without ever touching or lowering durable `last_reserved`.
+/// Caller holds the sequence's `mutation_owner` stripe so no refill can race.
+pub(crate) fn advance_live_runtime_past_on(engine: &StorageEngine, name: &str, merged_extreme: i64) {
+    let rt = {
+        let ns = namespace_of(engine);
+        let guard = ns.store.lock();
+        guard.get(name).cloned()
+    };
+    let Some(rt) = rt else {
+        return;
+    };
+    if rt.increment == 0 {
+        return;
+    }
+    let step = rt.increment as i128;
+    loop {
+        let cur = rt.next.load(Ordering::Acquire);
+        let end = rt.block_end.load(Ordering::Acquire);
+        if !rt.in_block(cur, end) {
+            break;
+        }
+        if step > 0 {
+            if cur > merged_extreme {
+                break;
+            }
+            let diff = merged_extreme as i128 - cur as i128;
+            let k = diff / step + 1;
+            let target_i128 = cur as i128 + k * step;
+            let target = if target_i128 > end as i128 {
+                if end == i64::MAX {
+                    exhaust_and_invalidate_cache_on(engine, name);
+                    return;
+                }
+                end + 1
+            } else {
+                target_i128 as i64
+            };
+            if rt
+                .next
+                .compare_exchange(cur, target, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let served = (target_i128 - step).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                rt.last_served.fetch_max(served, Ordering::Relaxed);
+                break;
+            }
+        } else {
+            if cur < merged_extreme {
+                break;
+            }
+            let abs_step = -step;
+            let diff = cur as i128 - merged_extreme as i128;
+            let k = diff / abs_step + 1;
+            let target_i128 = cur as i128 - k * abs_step;
+            let target = if target_i128 < end as i128 {
+                if end == i64::MIN {
+                    exhaust_and_invalidate_cache_on(engine, name);
+                    return;
+                }
+                end - 1
+            } else {
+                target_i128 as i64
+            };
+            if rt
+                .next
+                .compare_exchange(cur, target, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let served = (target_i128 + abs_step).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                let mut prev = rt.last_served.load(Ordering::Relaxed);
+                while prev == i64::MIN || served < prev {
+                    match rt
+                        .last_served
+                        .compare_exchange_weak(prev, served, Ordering::Relaxed, Ordering::Relaxed)
+                    {
+                        Ok(_) => break,
+                        Err(actual) => prev = actual,
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
 /// [`with_sequence_ddl_owner`] for a set of sequence names: acquires every
 /// distinct `mutation_owner` stripe in ascending index order so concurrent
 /// `nextval`/`setval` refills cannot race between a persisted-state read and

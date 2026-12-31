@@ -19464,7 +19464,8 @@ impl StorageEngine {
             crate::sql::sequences::with_sequence_mutation_owners(self, &owned_seq_names, |release_seq_owners| {
                 let mut pending_seq_states: std::collections::HashMap<String, super::catalog::PersistedSeqState> =
                     std::collections::HashMap::new();
-                let mut advanced_sequences: Vec<String> = Vec::new();
+                let mut durable_advanced: Vec<String> = Vec::new();
+                let mut live_advance_targets: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
                 for (Landing { schema, rows, .. }, owned) in landings.iter().zip(landing_owned_seqs.into_iter()) {
                     for seq in owned {
                         let Some(col_name) = seq.owned_by_column.as_deref() else {
@@ -19498,8 +19499,18 @@ impl StorageEngine {
                             else {
                                 continue;
                             };
-                            let behind = st.last_reserved < largest || (st.last_reserved == largest && !st.is_called);
-                            if !behind || largest < seq.min_value {
+                            if largest < seq.min_value {
+                                continue;
+                            }
+                            let durable_behind =
+                                st.last_reserved < largest || (st.last_reserved == largest && !st.is_called);
+                            if !durable_behind {
+                                if !durable_advanced.iter().any(|n| n == &seq.name) {
+                                    live_advance_targets
+                                        .entry(seq.name.clone())
+                                        .and_modify(|cur| *cur = (*cur).max(largest))
+                                        .or_insert(largest);
+                                }
                                 continue;
                             }
                             largest.min(seq.max_value)
@@ -19513,13 +19524,22 @@ impl StorageEngine {
                             else {
                                 continue;
                             };
-                            let behind = match &cur_state {
+                            if smallest > seq.max_value {
+                                continue;
+                            }
+                            let durable_behind = match &cur_state {
                                 Some(st) => {
                                     st.last_reserved > smallest || (st.last_reserved == smallest && !st.is_called)
                                 }
                                 None => smallest <= seq.start_value,
                             };
-                            if !behind || smallest > seq.max_value {
+                            if !durable_behind {
+                                if !durable_advanced.iter().any(|n| n == &seq.name) {
+                                    live_advance_targets
+                                        .entry(seq.name.clone())
+                                        .and_modify(|cur| *cur = (*cur).min(smallest))
+                                        .or_insert(smallest);
+                                }
                                 continue;
                             }
                             smallest.max(seq.min_value)
@@ -19533,13 +19553,14 @@ impl StorageEngine {
                             Catalog::encode_sequence_state(&new_state)?,
                         )?;
                         pending_seq_states.insert(seq.name.clone(), new_state);
-                        if !advanced_sequences.iter().any(|n| n == &seq.name) {
-                            advanced_sequences.push(seq.name);
+                        live_advance_targets.remove(&seq.name);
+                        if !durable_advanced.iter().any(|n| n == &seq.name) {
+                            durable_advanced.push(seq.name);
                         }
                     }
                 }
                 #[cfg(feature = "internal-tests")]
-                if !advanced_sequences.is_empty() {
+                if !durable_advanced.is_empty() || !live_advance_targets.is_empty() {
                     if let Some(hook) = AFTER_MERGE_SEQ_STATE_READ.with(|next| next.borrow_mut().take()) {
                         hook();
                     }
@@ -19570,8 +19591,11 @@ impl StorageEngine {
                             for (table, target) in &raised_counters {
                                 self.raise_row_counter_to(table, *target);
                             }
-                            for seq_name in &advanced_sequences {
-                                crate::sql::sequences::invalidate_cache_on(self, seq_name);
+                            for seq_name in &durable_advanced {
+                                crate::sql::sequences::exhaust_and_invalidate_cache_on(self, seq_name);
+                            }
+                            for (seq_name, extreme) in &live_advance_targets {
+                                crate::sql::sequences::advance_live_runtime_past_on(self, seq_name, *extreme);
                             }
                             // Release sequence mutation stripes BEFORE returning to any
                             // synchronous standby wait in `finish_replication_wait_and_log`.
