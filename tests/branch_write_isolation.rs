@@ -2316,3 +2316,123 @@ async fn copy_from_on_a_branch_is_atomic_and_branch_only() {
     s.db.execute("DROP BRANCH b").unwrap();
     assert_main_unchanged(&s.db, &snapshot, Family::Text, "after DROP BRANCH");
 }
+
+/// Parallel `INSERT`s on main during `MERGE BRANCH` must never hand out duplicate
+/// values on either an increasing or a decreasing owned sequence.
+#[test]
+fn merge_branch_does_not_race_parallel_nextval_on_inc_or_dec_sequence() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    // 1. Increasing owned sequence: parallel INSERTs use a PRIMARY KEY on `s` so any
+    //    duplicate handed out by `nextval` fails immediately with a unique violation.
+    for round in 0..3 {
+        let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+        let seq = format!("r_inc_seq_{round}");
+        let tbl = format!("r_inc_{round}");
+        db.execute(&format!("CREATE SEQUENCE {seq} INCREMENT BY 1 START 1 CACHE 100"))
+            .unwrap();
+        db.execute(&format!("CREATE TABLE {tbl} (k TEXT PRIMARY KEY, s INT DEFAULT nextval('{seq}'))"))
+            .unwrap();
+        db.execute(&format!("ALTER SEQUENCE {seq} OWNED BY {tbl}.s")).unwrap();
+        let main_tbl = format!("r_inc_main_{round}");
+        db.execute(&format!("CREATE TABLE {main_tbl} (s INT PRIMARY KEY)")).unwrap();
+
+        let b = format!("bi_{round}");
+        db.execute(&format!("CREATE BRANCH {b}")).unwrap();
+        db.execute(&format!("USE BRANCH {b}")).unwrap();
+        let batch: String = (0..500)
+            .map(|i| format!("('b{i}', {})", 200 + (i % 50)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        db.execute(&format!("INSERT INTO {tbl} VALUES {batch}")).unwrap();
+        db.execute("USE BRANCH main").unwrap();
+        db.execute(&format!("SELECT setval('{seq}', 1, false)")).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let done_count = Arc::new(AtomicUsize::new(0));
+        let db_w = Arc::clone(&db);
+        let stop_w = Arc::clone(&stop);
+        let done_w = Arc::clone(&done_count);
+        let ins = format!("INSERT INTO {main_tbl} (s) VALUES (nextval('{seq}'))");
+        let worker = std::thread::spawn(move || {
+            while !stop_w.load(Ordering::Acquire) {
+                db_w.execute(&ins).unwrap_or_else(|e| {
+                    panic!("increasing sequence duplicate or error during parallel INSERT + MERGE BRANCH: {e}")
+                });
+                done_w.fetch_add(1, Ordering::Release);
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while done_count.load(Ordering::Acquire) == 0 {
+            if worker.is_finished() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for parallel INSERT worker (inc round {round})");
+            std::thread::yield_now();
+        }
+        if !worker.is_finished() {
+            db.execute(&format!("MERGE BRANCH {b} INTO main")).unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        assert!(done_count.load(Ordering::Acquire) > 0, "expected parallel INSERTs (inc round {round})");
+    }
+
+    // 2. Decreasing owned sequence.
+    for round in 0..3 {
+        let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+        let seq = format!("r_dec_seq_{round}");
+        let tbl = format!("r_dec_{round}");
+        db.execute(&format!(
+            "CREATE SEQUENCE {seq} INCREMENT BY -1 START -1 MINVALUE -1000000 MAXVALUE -1 CACHE 100"
+        ))
+        .unwrap();
+        db.execute(&format!("CREATE TABLE {tbl} (k TEXT PRIMARY KEY, s INT DEFAULT nextval('{seq}'))"))
+            .unwrap();
+        db.execute(&format!("ALTER SEQUENCE {seq} OWNED BY {tbl}.s")).unwrap();
+        let main_tbl = format!("r_dec_main_{round}");
+        db.execute(&format!("CREATE TABLE {main_tbl} (s INT PRIMARY KEY)")).unwrap();
+
+        let b = format!("bd_{round}");
+        db.execute(&format!("CREATE BRANCH {b}")).unwrap();
+        db.execute(&format!("USE BRANCH {b}")).unwrap();
+        let batch: String = (0..500)
+            .map(|i| format!("('b{i}', {})", -200 - (i % 50)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        db.execute(&format!("INSERT INTO {tbl} VALUES {batch}")).unwrap();
+        db.execute("USE BRANCH main").unwrap();
+        db.execute(&format!("SELECT setval('{seq}', -1, false)")).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let done_count = Arc::new(AtomicUsize::new(0));
+        let db_w = Arc::clone(&db);
+        let stop_w = Arc::clone(&stop);
+        let done_w = Arc::clone(&done_count);
+        let ins = format!("INSERT INTO {main_tbl} (s) VALUES (nextval('{seq}'))");
+        let worker = std::thread::spawn(move || {
+            while !stop_w.load(Ordering::Acquire) {
+                db_w.execute(&ins).unwrap_or_else(|e| {
+                    panic!("decreasing sequence duplicate or error during parallel INSERT + MERGE BRANCH: {e}")
+                });
+                done_w.fetch_add(1, Ordering::Release);
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while done_count.load(Ordering::Acquire) == 0 {
+            if worker.is_finished() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for parallel INSERT worker (dec round {round})");
+            std::thread::yield_now();
+        }
+        if !worker.is_finished() {
+            db.execute(&format!("MERGE BRANCH {b} INTO main")).unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        assert!(done_count.load(Ordering::Acquire) > 0, "expected parallel INSERTs (dec round {round})");
+    }
+}

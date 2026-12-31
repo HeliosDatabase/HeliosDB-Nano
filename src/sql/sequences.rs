@@ -207,12 +207,16 @@ impl SeqNamespace {
 
     // Only cold definition/load/reservation paths use these fixed stripes.
     // Cached nextval performs no owner lookup or additional atomic operation.
-    #[allow(clippy::indexing_slicing)] // Modulo the fixed nonzero array length.
-    fn mutation_owner(&self, name: &str) -> &Mutex<()> {
+    fn mutation_owner_stripe(name: &str) -> usize {
         let hash = name.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
         });
-        &self.mutation_owners[(hash as usize) % MUTATION_OWNER_STRIPES]
+        (hash as usize) % MUTATION_OWNER_STRIPES
+    }
+
+    #[allow(clippy::indexing_slicing)] // Modulo the fixed nonzero array length.
+    fn mutation_owner(&self, name: &str) -> &Mutex<()> {
+        &self.mutation_owners[Self::mutation_owner_stripe(name)]
     }
 
     fn runtime_is_current(&self, name: &str, runtime: &Arc<SeqRuntime>) -> Result<bool> {
@@ -477,6 +481,34 @@ pub fn invalidate_cache(name: &str) {
 /// `storage` in hand at the point they evict.
 pub fn invalidate_cache_on(engine: &StorageEngine, name: &str) {
     namespace_of(engine).store.lock().remove(name);
+}
+
+/// [`with_sequence_ddl_owner`] for a set of sequence names: acquires every
+/// distinct `mutation_owner` stripe in ascending index order so concurrent
+/// `nextval`/`setval` refills cannot race between a persisted-state read and
+/// its atomic commit + cache invalidation (and two names sharing a stripe never
+/// self-deadlock).
+#[allow(clippy::indexing_slicing)] // Stripes are modulo MUTATION_OWNER_STRIPES.
+pub(crate) fn with_sequence_mutation_owners<T>(
+    engine: &StorageEngine,
+    names: &std::collections::BTreeSet<String>,
+    change: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if names.is_empty() {
+        return change();
+    }
+    let ns = namespace_of(engine);
+    let stripes: std::collections::BTreeSet<usize> = names
+        .iter()
+        .map(|name| SeqNamespace::mutation_owner_stripe(name))
+        .collect();
+    let mut guards = Vec::with_capacity(stripes.len());
+    for stripe in stripes {
+        guards.push(ns.mutation_owners[stripe].lock());
+    }
+    let outcome = change();
+    drop(guards);
+    outcome
 }
 
 /// Keep the managed definition's owner through planning, its native group

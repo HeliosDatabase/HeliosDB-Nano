@@ -19306,10 +19306,9 @@ impl StorageEngine {
         applied: &mut bool,
     ) -> Result<()> {
         let mut raised_counters: Vec<(String, u64)> = Vec::new();
-        let mut pending_seq_states: std::collections::HashMap<String, super::catalog::PersistedSeqState> =
-            std::collections::HashMap::new();
-        let mut advanced_sequences: Vec<String> = Vec::new();
         let catalog = self.catalog();
+        let mut owned_seq_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut landing_owned_seqs: Vec<Vec<super::catalog::PersistedSequence>> = Vec::with_capacity(landings.len());
         for Landing {
             table,
             schema,
@@ -19370,8 +19369,10 @@ impl StorageEngine {
             // this commits, as a transactional UPDATE that moves a key does.
             txn.note_index_key_removal(table);
             txn.note_pk_index_key_removal(table);
-            // Advance owned SERIAL / IDENTITY backing sequences atomically with the landed rows
-            // (walking partition parents to the root table that owns the sequence).
+            // Collect owned SERIAL / IDENTITY backing sequences (walking partition
+            // parents to the root table); state read + write + commit + cache eviction
+            // all run under `with_sequence_mutation_owners` below to prevent races
+            // against concurrent `nextval` / `setval` refills.
             let mut top_table = table.clone();
             for _ in 0..16 {
                 match super::partition_catalog::parent_of(self, &top_table)? {
@@ -19385,67 +19386,10 @@ impl StorageEngine {
                 catalog.get_table_schema(&top_table)?
             };
             let owned = crate::serial_columns::own_sequences(&catalog, &top_table, &top_schema)?;
-            for seq in owned {
-                let Some(col_name) = seq.owned_by_column.as_deref() else {
-                    continue;
-                };
-                let Some(col_idx) = schema.columns.iter().position(|c| c.name.eq_ignore_ascii_case(col_name)) else {
-                    continue;
-                };
-                let cur_state = match pending_seq_states.get(&seq.name) {
-                    Some(st) => Some(st.clone()),
-                    None => catalog.get_sequence_state(&seq.name)?,
-                };
-                let next_reserved = if seq.increment_by >= 0 {
-                    let Some(largest) = rows
-                        .iter()
-                        .filter_map(|row| row.new.as_ref())
-                        .filter_map(|t| t.values.get(col_idx))
-                        .filter_map(crate::serial_columns::integer_in)
-                        .max()
-                    else {
-                        continue;
-                    };
-                    let behind = match &cur_state {
-                        Some(st) => st.last_reserved < largest || (st.last_reserved == largest && !st.is_called),
-                        None => largest >= seq.start_value,
-                    };
-                    if !behind || largest < seq.min_value {
-                        continue;
-                    }
-                    largest.min(seq.max_value)
-                } else {
-                    let Some(smallest) = rows
-                        .iter()
-                        .filter_map(|row| row.new.as_ref())
-                        .filter_map(|t| t.values.get(col_idx))
-                        .filter_map(crate::serial_columns::integer_in)
-                        .min()
-                    else {
-                        continue;
-                    };
-                    let behind = match &cur_state {
-                        Some(st) => st.last_reserved > smallest || (st.last_reserved == smallest && !st.is_called),
-                        None => smallest <= seq.start_value,
-                    };
-                    if !behind || smallest > seq.max_value {
-                        continue;
-                    }
-                    smallest.max(seq.min_value)
-                };
-                let new_state = super::catalog::PersistedSeqState {
-                    last_reserved: next_reserved,
-                    is_called: true,
-                };
-                txn.put(
-                    Catalog::sequence_state_key(&seq.name),
-                    Catalog::encode_sequence_state(&new_state)?,
-                )?;
-                pending_seq_states.insert(seq.name.clone(), new_state);
-                if !advanced_sequences.iter().any(|n| n == &seq.name) {
-                    advanced_sequences.push(seq.name);
-                }
+            for seq in &owned {
+                owned_seq_names.insert(seq.name.clone());
             }
+            landing_owned_seqs.push(owned);
         }
         if let Some(progress) = progress {
             self.stage_branch_merge_intent(progress, &txn)?;
@@ -19508,57 +19452,129 @@ impl StorageEngine {
         }
         self.merge_failpoint_tick(MergeFailSite::TableClaimed)?;
 
-        let commit_ts = self.next_txn_commit_timestamp(&txn);
-        let attempt = super::write_outcome::WriteAttempt::default();
         let mut publication_error = None;
-        let result = txn.commit_with_timestamp_settled(commit_ts, &attempt, |_, outcome, _| {
-            use super::write_outcome::WriteOutcome;
-            match outcome {
-                WriteOutcome::NotWritten => {
-                    // The native group was refused. Restore every eager key while
-                    // this transaction still owns its key/row/census holds.
-                    claims.clear();
-                }
-                WriteOutcome::Unknown => {
-                    for (table, claim) in std::mem::take(&mut claims) {
-                        claim.disarm_for_reconciliation();
-                        self.quarantine_generic_indexes(table, "MERGE BRANCH native outcome is unknown");
+        let result = crate::sql::sequences::with_sequence_mutation_owners(self, &owned_seq_names, || {
+            let mut pending_seq_states: std::collections::HashMap<String, super::catalog::PersistedSeqState> =
+                std::collections::HashMap::new();
+            let mut advanced_sequences: Vec<String> = Vec::new();
+            for (Landing { schema, rows, .. }, owned) in landings.iter().zip(landing_owned_seqs.into_iter()) {
+                for seq in owned {
+                    let Some(col_name) = seq.owned_by_column.as_deref() else {
+                        continue;
+                    };
+                    let Some(col_idx) = schema
+                        .columns
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(col_name))
+                    else {
+                        continue;
+                    };
+                    let cur_state = match pending_seq_states.get(&seq.name) {
+                        Some(st) => Some(st.clone()),
+                        None => catalog.get_sequence_state(&seq.name)?,
+                    };
+                    let next_reserved = if seq.increment_by >= 0 {
+                        let Some(largest) = rows
+                            .iter()
+                            .filter_map(|row| row.new.as_ref())
+                            .filter_map(|t| t.values.get(col_idx))
+                            .filter_map(crate::serial_columns::integer_in)
+                            .max()
+                        else {
+                            continue;
+                        };
+                        let behind = match &cur_state {
+                            Some(st) => st.last_reserved < largest || (st.last_reserved == largest && !st.is_called),
+                            None => largest >= seq.start_value,
+                        };
+                        if !behind || largest < seq.min_value {
+                            continue;
+                        }
+                        largest.min(seq.max_value)
+                    } else {
+                        let Some(smallest) = rows
+                            .iter()
+                            .filter_map(|row| row.new.as_ref())
+                            .filter_map(|t| t.values.get(col_idx))
+                            .filter_map(crate::serial_columns::integer_in)
+                            .min()
+                        else {
+                            continue;
+                        };
+                        let behind = match &cur_state {
+                            Some(st) => st.last_reserved > smallest || (st.last_reserved == smallest && !st.is_called),
+                            None => smallest <= seq.start_value,
+                        };
+                        if !behind || smallest > seq.max_value {
+                            continue;
+                        }
+                        smallest.max(seq.min_value)
+                    };
+                    let new_state = super::catalog::PersistedSeqState {
+                        last_reserved: next_reserved,
+                        is_called: true,
+                    };
+                    txn.put(
+                        Catalog::sequence_state_key(&seq.name),
+                        Catalog::encode_sequence_state(&new_state)?,
+                    )?;
+                    pending_seq_states.insert(seq.name.clone(), new_state);
+                    if !advanced_sequences.iter().any(|n| n == &seq.name) {
+                        advanced_sequences.push(seq.name);
                     }
                 }
-                WriteOutcome::Applied => {
-                    *applied = true;
-                    // A later fsync/ACK error does not turn these rows into an
-                    // abort. Complete all RAM publication before giving up holds.
-                    self.bump_schema_generation();
-                    for (table, target) in &raised_counters {
-                        self.raise_row_counter_to(table, *target);
+            }
+            let commit_ts = self.next_txn_commit_timestamp(&txn);
+            let attempt = super::write_outcome::WriteAttempt::default();
+            txn.commit_with_timestamp_settled(commit_ts, &attempt, |_, outcome, _| {
+                use super::write_outcome::WriteOutcome;
+                match outcome {
+                    WriteOutcome::NotWritten => {
+                        // The native group was refused. Restore every eager key while
+                        // this transaction still owns its key/row/census holds.
+                        claims.clear();
                     }
-                    for seq_name in &advanced_sequences {
-                        crate::sql::sequences::invalidate_cache_on(self, seq_name);
-                    }
-                    for (table, claim) in std::mem::take(&mut claims) {
-                        if let Err(error) = claim.finish() {
-                            let error = Error::storage(format!(
-                                "MERGE BRANCH: removing the keys {table} no longer holds: {error}"
-                            ));
-                            self.quarantine_generic_indexes(table, &error.to_string());
-                            publication_error.get_or_insert(error);
+                    WriteOutcome::Unknown => {
+                        for (table, claim) in std::mem::take(&mut claims) {
+                            claim.disarm_for_reconciliation();
+                            self.quarantine_generic_indexes(table, "MERGE BRANCH native outcome is unknown");
                         }
                     }
-                    for Landing {
-                        table, schema, rows, ..
-                    } in landings
-                    {
-                        if self.vector_indexes.table_has_indexes(table) {
-                            let actual: Vec<_> = rows.iter().map(|row| (row.row_id, row.new.clone())).collect();
-                            if let Err(error) = self.vector_indexes.reconcile_rows_ram_only(table, schema, &actual) {
+                    WriteOutcome::Applied => {
+                        *applied = true;
+                        // A later fsync/ACK error does not turn these rows into an
+                        // abort. Complete all RAM publication before giving up holds.
+                        self.bump_schema_generation();
+                        for (table, target) in &raised_counters {
+                            self.raise_row_counter_to(table, *target);
+                        }
+                        for seq_name in &advanced_sequences {
+                            crate::sql::sequences::invalidate_cache_on(self, seq_name);
+                        }
+                        for (table, claim) in std::mem::take(&mut claims) {
+                            if let Err(error) = claim.finish() {
+                                let error = Error::storage(format!(
+                                    "MERGE BRANCH: removing the keys {table} no longer holds: {error}"
+                                ));
                                 self.quarantine_generic_indexes(table, &error.to_string());
                                 publication_error.get_or_insert(error);
                             }
                         }
+                        for Landing {
+                            table, schema, rows, ..
+                        } in landings
+                        {
+                            if self.vector_indexes.table_has_indexes(table) {
+                                let actual: Vec<_> = rows.iter().map(|row| (row.row_id, row.new.clone())).collect();
+                                if let Err(error) = self.vector_indexes.reconcile_rows_ram_only(table, schema, &actual) {
+                                    self.quarantine_generic_indexes(table, &error.to_string());
+                                    publication_error.get_or_insert(error);
+                                }
+                            }
+                        }
                     }
                 }
-            }
+            })
         });
         // Preserve an original native/durability error ahead of a derived one.
         result?;
