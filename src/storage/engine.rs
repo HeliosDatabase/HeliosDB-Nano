@@ -77,6 +77,13 @@ thread_local! {
 thread_local! {
     static FAIL_NEXT_SEQUENCE_FLUSH_AFTER_APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AFTER_SEQUENCE_STATE_WRITE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AFTER_MERGE_SEQ_STATE_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(feature = "internal-tests")]
+#[doc(hidden)]
+pub fn debug_next_after_merge_seq_state_read(hook: impl FnOnce() + 'static) {
+    AFTER_MERGE_SEQ_STATE_READ.with(|next| *next.borrow_mut() = Some(Box::new(hook)));
 }
 
 #[derive(Clone, Copy)]
@@ -19453,7 +19460,7 @@ impl StorageEngine {
         self.merge_failpoint_tick(MergeFailSite::TableClaimed)?;
 
         let mut publication_error = None;
-        let result = crate::sql::sequences::with_sequence_mutation_owners(self, &owned_seq_names, || {
+        let result = crate::sql::sequences::with_sequence_mutation_owners(self, &owned_seq_names, |release_seq_owners| {
             let mut pending_seq_states: std::collections::HashMap<String, super::catalog::PersistedSeqState> =
                 std::collections::HashMap::new();
             let mut advanced_sequences: Vec<String> = Vec::new();
@@ -19474,6 +19481,13 @@ impl StorageEngine {
                         None => catalog.get_sequence_state(&seq.name)?,
                     };
                     let next_reserved = if seq.increment_by >= 0 {
+                        // Unsettled owned sequence (e.g. legacy SERIAL/IDENTITY from <= v5.5.1):
+                        // leave `meta:seqstate:` absent so the first `nextval` runs `settle_position`
+                        // -> `position_of` -> `largest_in_use` over main (incl. merged rows),
+                        // partitions, and live branches.
+                        let Some(st) = &cur_state else {
+                            continue;
+                        };
                         let Some(largest) = rows
                             .iter()
                             .filter_map(|row| row.new.as_ref())
@@ -19483,10 +19497,7 @@ impl StorageEngine {
                         else {
                             continue;
                         };
-                        let behind = match &cur_state {
-                            Some(st) => st.last_reserved < largest || (st.last_reserved == largest && !st.is_called),
-                            None => largest >= seq.start_value,
-                        };
+                        let behind = st.last_reserved < largest || (st.last_reserved == largest && !st.is_called);
                         if !behind || largest < seq.min_value {
                             continue;
                         }
@@ -19524,17 +19535,25 @@ impl StorageEngine {
                     }
                 }
             }
+            #[cfg(feature = "internal-tests")]
+            if !advanced_sequences.is_empty() {
+                if let Some(hook) = AFTER_MERGE_SEQ_STATE_READ.with(|next| next.borrow_mut().take()) {
+                    hook();
+                }
+            }
             let commit_ts = self.next_txn_commit_timestamp(&txn);
             let attempt = super::write_outcome::WriteAttempt::default();
             txn.commit_with_timestamp_settled(commit_ts, &attempt, |_, outcome, _| {
                 use super::write_outcome::WriteOutcome;
                 match outcome {
                     WriteOutcome::NotWritten => {
+                        release_seq_owners();
                         // The native group was refused. Restore every eager key while
                         // this transaction still owns its key/row/census holds.
                         claims.clear();
                     }
                     WriteOutcome::Unknown => {
+                        release_seq_owners();
                         for (table, claim) in std::mem::take(&mut claims) {
                             claim.disarm_for_reconciliation();
                             self.quarantine_generic_indexes(table, "MERGE BRANCH native outcome is unknown");
@@ -19551,6 +19570,9 @@ impl StorageEngine {
                         for seq_name in &advanced_sequences {
                             crate::sql::sequences::invalidate_cache_on(self, seq_name);
                         }
+                        // Release sequence mutation stripes BEFORE returning to any
+                        // synchronous standby wait in `finish_replication_wait_and_log`.
+                        release_seq_owners();
                         for (table, claim) in std::mem::take(&mut claims) {
                             if let Err(error) = claim.finish() {
                                 let error = Error::storage(format!(
@@ -30548,6 +30570,106 @@ mod sst_bulk_copy_fence_tests {
                     Value::Int4(expected_score),
                     Value::String(format!("sst_{expected_id}")),
                 ]
+            );
+        }
+    }
+
+    #[cfg(feature = "internal-tests")]
+    #[test]
+    fn merge_seq_state_read_blocks_concurrent_nextval_and_prevents_duplicates() {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        for (label, seq_ddl, br_val, expected_start_next) in [
+            (
+                "inc",
+                "CREATE SEQUENCE mhr_i INCREMENT BY 1 START 1 CACHE 1",
+                20i64,
+                2i64,
+            ),
+            (
+                "dec",
+                "CREATE SEQUENCE mhr_d INCREMENT BY -1 START -1 MINVALUE -100000 MAXVALUE -1 CACHE 1",
+                -20i64,
+                -2i64,
+            ),
+        ] {
+            let db = Arc::new(crate::EmbeddedDatabase::new_in_memory().unwrap());
+            let seq = if label == "inc" { "mhr_i" } else { "mhr_d" };
+            let tbl = format!("mhr_t_{label}");
+            db.execute(seq_ddl).unwrap();
+            db.execute(&format!("CREATE TABLE {tbl} (k TEXT PRIMARY KEY, s INT DEFAULT nextval('{seq}'))"))
+                .unwrap();
+            db.execute(&format!("ALTER SEQUENCE {seq} OWNED BY {tbl}.s")).unwrap();
+            // Ensure sequence state exists (settled).
+            let (init_rows, _) = db.query_with_columns(&format!("SELECT nextval('{seq}')")).unwrap();
+            assert_eq!(init_rows[0].values[0].to_string(), if label == "inc" { "1" } else { "-1" });
+
+            db.execute(&format!("CREATE BRANCH b_{label}")).unwrap();
+            db.execute(&format!("USE BRANCH b_{label}")).unwrap();
+            db.execute(&format!("INSERT INTO {tbl} VALUES ('k1', {br_val})")).unwrap();
+            db.execute("USE BRANCH main").unwrap();
+
+            let db_worker = Arc::clone(&db);
+            let seq_name = seq.to_string();
+            let hook_entered = Arc::new(AtomicBool::new(false));
+            let worker_done = Arc::new(AtomicBool::new(false));
+            let hook_entered_c = Arc::clone(&hook_entered);
+            let worker_done_c = Arc::clone(&worker_done);
+            let worker_handle = std::sync::Mutex::new(None);
+            let worker_handle_c = Arc::new(worker_handle);
+            let worker_handle_hook = Arc::clone(&worker_handle_c);
+
+            debug_next_after_merge_seq_state_read(move || {
+                hook_entered_c.store(true, Ordering::Release);
+                let db_w = Arc::clone(&db_worker);
+                let s_w = seq_name.clone();
+                let wd = Arc::clone(&worker_done_c);
+                let handle = std::thread::spawn(move || {
+                    let mut vals = Vec::new();
+                    for _ in 0..50 {
+                        let (r, _) = db_w
+                            .query_with_columns(&format!("SELECT nextval('{s_w}')"))
+                            .unwrap();
+                        if let Some(Value::Int8(v)) = r[0].values.first() {
+                            vals.push(*v);
+                        }
+                    }
+                    wd.store(true, Ordering::Release);
+                    vals
+                });
+                // With `with_sequence_mutation_owners` held, the worker cannot finish until
+                // this hook returns and the merge commits + evicts + releases the stripe.
+                std::thread::sleep(Duration::from_millis(120));
+                *worker_handle_hook.lock().unwrap() = Some(handle);
+            });
+
+            db.execute(&format!("MERGE BRANCH b_{label} INTO main")).unwrap();
+            assert!(hook_entered.load(Ordering::Acquire), "[{label}] hook did not fire");
+            let handle = worker_handle_c.lock().unwrap().take().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !worker_done.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let vals = handle.join().unwrap();
+            let mut seen = HashSet::new();
+            seen.insert(if label == "inc" { 1i64 } else { -1i64 });
+            for v in vals {
+                assert!(
+                    seen.insert(v),
+                    "[{label}] duplicate sequence value {v} handed out across MERGE BRANCH"
+                );
+            }
+            let (after_r, _) = db.query_with_columns(&format!("SELECT nextval('{seq}')")).unwrap();
+            let after_v = match after_r[0].values[0] {
+                Value::Int8(v) => v,
+                ref other => panic!("unexpected nextval: {other:?}"),
+            };
+            assert!(
+                seen.insert(after_v),
+                "[{label}] post-merge nextval {after_v} duplicated an earlier value (expected >= {expected_start_next})"
             );
         }
     }

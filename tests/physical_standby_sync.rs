@@ -361,3 +361,71 @@ async fn heartbeats_never_regress_the_recorded_sequences_and_health_lists_the_st
         Ok(vec![1, 2, 3])
     );
 }
+
+/// Fix 5 safety: `MERGE BRANCH` must release sequence `mutation_owner` stripes
+/// inside `WriteOutcome::Applied` BEFORE waiting for a synchronous standby ACK.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_branch_releases_sequence_stripes_before_sync_standby_wait() {
+    let p = pair();
+    let (primary, standby) = start(&p, "[replication]\nsync_mode = \"sync\"\nsync_timeout_ms = 60000\n").await;
+    let writer = connect(p.pg_p).await;
+    wait_following(&p, &primary, &writer).await;
+    writer
+        .batch_execute(
+            "CREATE TABLE ms_t (k TEXT PRIMARY KEY, s SERIAL);
+             INSERT INTO ms_t (k) VALUES ('m1');
+             CREATE SEQUENCE other_seq START 1 CACHE 1;",
+        )
+        .await
+        .unwrap();
+    writer.batch_execute("CREATE BRANCH b_ms").await.unwrap();
+    writer.batch_execute("USE BRANCH b_ms").await.unwrap();
+    writer.batch_execute("INSERT INTO ms_t VALUES ('b1', 50)").await.unwrap();
+    writer.batch_execute("USE BRANCH main").await.unwrap();
+
+    // Pause standby so MERGE BRANCH blocks waiting for synchronous replication ACK.
+    standby.pause();
+    let merge_client = connect(p.pg_p).await;
+    let merge_task = tokio::spawn(async move {
+        merge_client.batch_execute("MERGE BRANCH b_ms INTO main").await
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!merge_task.is_finished(), "MERGE BRANCH should be waiting for paused standby");
+
+    // While MERGE BRANCH waits on the standby, both the merged table's sequence AND
+    // another sequence must answer `nextval()` promptly (stripes already released).
+    let caller = connect(p.pg_p).await;
+    let t0 = Instant::now();
+    let r1 = tokio::time::timeout(
+        Duration::from_secs(5),
+        caller.simple_query("SELECT nextval('ms_t_s_seq')"),
+    )
+    .await
+    .expect("ms_t_s_seq nextval blocked while MERGE BRANCH waited for paused standby")
+    .unwrap();
+    let r2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        caller.simple_query("SELECT nextval('other_seq')"),
+    )
+    .await
+    .expect("other_seq nextval blocked while MERGE BRANCH waited for paused standby")
+    .unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    let val_of = |msgs: Vec<tokio_postgres::SimpleQueryMessage>| -> i64 {
+        msgs.into_iter()
+            .find_map(|m| match m {
+                tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0)?.parse().ok(),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(val_of(r1) >= 51, "merged sequence must already be advanced past 50");
+    assert_eq!(val_of(r2), 1);
+
+    standby.resume();
+    tokio::time::timeout(Duration::from_secs(30), merge_task)
+        .await
+        .expect("MERGE BRANCH did not finish after standby resumed")
+        .unwrap()
+        .unwrap();
+}

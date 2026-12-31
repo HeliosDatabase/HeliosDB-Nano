@@ -488,14 +488,19 @@ pub fn invalidate_cache_on(engine: &StorageEngine, name: &str) {
 /// `nextval`/`setval` refills cannot race between a persisted-state read and
 /// its atomic commit + cache invalidation (and two names sharing a stripe never
 /// self-deadlock).
+///
+/// Passes a `release` closure so the caller can drop all held stripe guards
+/// immediately after cache invalidation inside `commit_with_timestamp_settled`'s
+/// `settle` callback — before waiting on a synchronous standby.
 #[allow(clippy::indexing_slicing)] // Stripes are modulo MUTATION_OWNER_STRIPES.
 pub(crate) fn with_sequence_mutation_owners<T>(
     engine: &StorageEngine,
     names: &std::collections::BTreeSet<String>,
-    change: impl FnOnce() -> Result<T>,
+    change: impl FnOnce(&mut dyn FnMut()) -> Result<T>,
 ) -> Result<T> {
     if names.is_empty() {
-        return change();
+        let mut noop = || {};
+        return change(&mut noop);
     }
     let ns = namespace_of(engine);
     let stripes: std::collections::BTreeSet<usize> = names
@@ -506,8 +511,11 @@ pub(crate) fn with_sequence_mutation_owners<T>(
     for stripe in stripes {
         guards.push(ns.mutation_owners[stripe].lock());
     }
-    let outcome = change();
-    drop(guards);
+    let mut release = || {
+        guards.clear();
+    };
+    let outcome = change(&mut release);
+    release();
     outcome
 }
 
