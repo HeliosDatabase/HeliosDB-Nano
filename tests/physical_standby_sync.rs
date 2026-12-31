@@ -156,12 +156,17 @@ async fn semi_sync_with_min_acks_two_and_one_standby_warns_or_fails_but_the_comm
     // like PostgreSQL's cancelled synchronous commit.
     let fail = "[replication]\nsync_mode = \"semi-sync\"\nmin_acks = 2\nsync_timeout_ms = 1500\n\
                 sync_timeout_action = \"fail\"\n";
+    let mysql_port = free_port();
+    let mut primary_args = p.primary_args.clone();
+    primary_args.push("--mysql".to_string());
+    primary_args.push("--mysql-listen".to_string());
+    primary_args.push(format!("127.0.0.1:{mysql_port}"));
     let primary = Daemon::spawn(
         p.dir.path(),
         "primary-fail",
         &p.dir.path().join("primary"),
         &p.token,
-        &p.primary_args,
+        &primary_args,
         Some(fail),
     );
     let writer = connect(p.pg_p).await;
@@ -176,6 +181,119 @@ async fn semi_sync_with_min_acks_two_and_one_standby_warns_or_fails_but_the_comm
     assert_eq!(settle(p.pg_s, &[1, 2], Duration::from_secs(30)).await, Ok(vec![1, 2]));
     // `fail` never degrades: the next short commit fails too.
     assert!(reader.batch_execute("INSERT INTO t VALUES (3)").await.is_err());
+
+    // Verify EVERY PG simple, PG extended/prepared, COPY, BEGIN..COMMIT, and MySQL wire path
+    // reports `NOT_CONFIRMED` while keeping the local commit on the primary.
+    let assert_not_confirmed = |label: &str, err: tokio_postgres::Error| {
+        let msg = message(&err);
+        assert!(
+            msg.contains(NOT_CONFIRMED),
+            "{label}: expected `{NOT_CONFIRMED}`, got `{msg}`"
+        );
+    };
+    assert_not_confirmed(
+        "pg simple UPDATE",
+        reader.batch_execute("UPDATE t SET id = 4 WHERE id = 3").await.unwrap_err(),
+    );
+    assert_not_confirmed(
+        "pg simple DELETE",
+        reader.batch_execute("DELETE FROM t WHERE id = 4").await.unwrap_err(),
+    );
+    assert_not_confirmed(
+        "pg simple BEGIN..INSERT..COMMIT",
+        reader
+            .batch_execute("BEGIN; INSERT INTO t VALUES (5); COMMIT;")
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(ids(&reader).await, Ok(vec![1, 2, 5]));
+
+    // PG extended/prepared INSERT, UPDATE, DELETE.
+    let prep_ins = reader.prepare("INSERT INTO t VALUES ($1)").await.unwrap();
+    assert_not_confirmed(
+        "pg extended INSERT",
+        reader.execute(&prep_ins, &[&6i32]).await.unwrap_err(),
+    );
+    let prep_upd = reader.prepare("UPDATE t SET id = $1 WHERE id = $2").await.unwrap();
+    assert_not_confirmed(
+        "pg extended UPDATE",
+        reader.execute(&prep_upd, &[&7i32, &6i32]).await.unwrap_err(),
+    );
+    let prep_del = reader.prepare("DELETE FROM t WHERE id = $1").await.unwrap();
+    assert_not_confirmed(
+        "pg extended DELETE",
+        reader.execute(&prep_del, &[&7i32]).await.unwrap_err(),
+    );
+    assert_eq!(ids(&reader).await, Ok(vec![1, 2, 5]));
+
+    // PG COPY FROM STDIN.
+    {
+        use futures::SinkExt;
+        let sink = reader.copy_in("COPY t (id) FROM STDIN").await.unwrap();
+        futures::pin_mut!(sink);
+        sink.send(bytes::Bytes::from_static(b"8\n")).await.unwrap();
+        assert_not_confirmed("pg COPY FROM STDIN", sink.finish().await.unwrap_err());
+        assert_eq!(ids(&reader).await, Ok(vec![1, 2, 5, 8]));
+    }
+
+    // MySQL wire INSERT (trust mode).
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut tcp = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::TcpStream::connect(("127.0.0.1", mysql_port)),
+        )
+        .await
+        .expect("mysql connect timeout")
+        .expect("mysql connect");
+        // Read server initial handshake packet.
+        let mut hdr = [0u8; 4];
+        tcp.read_exact(&mut hdr).await.unwrap();
+        let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+        let mut greet = vec![0u8; len];
+        tcp.read_exact(&mut greet).await.unwrap();
+        // Send minimal CLIENT_PROTOCOL_41 handshake response for user `root` (trust auth, no password).
+        let caps: u32 = 0x0000_0200 | 0x0000_8000 | 0x0000_2000;
+        let mut resp = Vec::with_capacity(64);
+        resp.extend_from_slice(&caps.to_le_bytes());
+        resp.extend_from_slice(&(1u32 << 24).to_le_bytes());
+        resp.push(45); // utf8mb4
+        resp.extend_from_slice(&[0u8; 23]);
+        resp.extend_from_slice(b"root\0");
+        resp.push(0); // empty auth response
+        let mut pkt = Vec::with_capacity(4 + resp.len());
+        pkt.extend_from_slice(&(resp.len() as u32).to_le_bytes()[..3]);
+        pkt.push(1);
+        pkt.extend_from_slice(&resp);
+        tcp.write_all(&pkt).await.unwrap();
+        // Read OK packet.
+        tcp.read_exact(&mut hdr).await.unwrap();
+        let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+        let mut ok_pkt = vec![0u8; len];
+        tcp.read_exact(&mut ok_pkt).await.unwrap();
+        assert_eq!(ok_pkt[0], 0x00, "mysql handshake ok: {ok_pkt:?}");
+        // Send COM_QUERY: INSERT INTO t VALUES (9).
+        let sql = b"INSERT INTO t VALUES (9)";
+        let qlen = (1 + sql.len()) as u32;
+        let mut qpkt = Vec::with_capacity(5 + sql.len());
+        qpkt.extend_from_slice(&qlen.to_le_bytes()[..3]);
+        qpkt.push(0);
+        qpkt.push(0x03); // COM_QUERY
+        qpkt.extend_from_slice(sql);
+        tcp.write_all(&qpkt).await.unwrap();
+        // Read ERR packet (0xFF).
+        tcp.read_exact(&mut hdr).await.unwrap();
+        let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+        let mut err_pkt = vec![0u8; len];
+        tcp.read_exact(&mut err_pkt).await.unwrap();
+        assert_eq!(err_pkt[0], 0xFF, "mysql INSERT must return ERR packet: {err_pkt:?}");
+        let err_msg = String::from_utf8_lossy(&err_pkt[9..]);
+        assert!(
+            err_msg.contains(NOT_CONFIRMED),
+            "mysql INSERT expected `{NOT_CONFIRMED}`, got `{err_msg}`"
+        );
+        assert_eq!(ids(&reader).await, Ok(vec![1, 2, 5, 8, 9]));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

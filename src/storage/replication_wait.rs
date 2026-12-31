@@ -104,6 +104,20 @@ pub async fn report_scope<F: Future>(future: F) -> F::Output {
     UNCONFIRMED.scope(RefCell::new(None), future).await
 }
 
+/// Serve one client request with its own unconfirmed-commit slot and return
+/// both the future's output and any unconfirmed-commit message captured before
+/// the scope ends. Use this whenever the caller inspects the message after the
+/// inner scope returns (avoiding dropping a nested scope's slot prematurely).
+pub async fn report_scope_with_unconfirmed<F: Future>(future: F) -> (F::Output, Option<String>) {
+    UNCONFIRMED
+        .scope(RefCell::new(None), async move {
+            let out = future.await;
+            let unconfirmed = take_unconfirmed();
+            (out, unconfirmed)
+        })
+        .await
+}
+
 /// The unconfirmed commit the current request made, if any (taken: each is
 /// reported once). Always `None` outside a [`report_scope`].
 pub fn take_unconfirmed() -> Option<String> {
@@ -135,6 +149,20 @@ mod tests {
         // Outside any request it is logged, never stored.
         report("orphan".into());
         assert_eq!(take_unconfirmed(), None);
+
+        // Nested scope captured cleanly by `report_scope_with_unconfirmed` without clobbering outer.
+        let (inner_out, outer_seen) = report_scope(async {
+            report("outer".into());
+            let inner = report_scope_with_unconfirmed(async {
+                report("inner".into());
+                42
+            })
+            .await;
+            (inner, take_unconfirmed())
+        })
+        .await;
+        assert_eq!(inner_out, (42, Some("inner".into())));
+        assert_eq!(outer_seen.as_deref(), Some("outer"));
     }
 
     #[test]

@@ -2319,6 +2319,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     }
 
     async fn run_statement_unaudited(&mut self, raw_statement: &str) -> Result<()> {
+        if crate::storage::replication_wait::sync_wait_active() {
+            crate::storage::replication_wait::report_scope(self.run_statement_unaudited_inner(raw_statement)).await
+        } else {
+            self.run_statement_unaudited_inner(raw_statement).await
+        }
+    }
+
+    async fn run_statement_unaudited_inner(&mut self, raw_statement: &str) -> Result<()> {
         self.questions = self.questions.wrapping_add(1);
         // The statement log of a conformance run: `RUST_LOG=mysql_statements=debug`.
         if tracing::enabled!(target: "mysql_statements", tracing::Level::DEBUG) {
@@ -3972,7 +3980,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         Ok(())
     }
 
-    async fn handle_stmt_execute(&mut self, mut payload: Bytes) -> Result<()> {
+    async fn handle_stmt_execute(&mut self, payload: Bytes) -> Result<()> {
+        if crate::storage::replication_wait::sync_wait_active() {
+            crate::storage::replication_wait::report_scope(self.handle_stmt_execute_inner(payload)).await
+        } else {
+            self.handle_stmt_execute_inner(payload).await
+        }
+    }
+
+    async fn handle_stmt_execute_inner(&mut self, mut payload: Bytes) -> Result<()> {
         if payload.remaining() < 9 {
             return Err(MySqlError::Protocol("COM_STMT_EXECUTE too short".into()));
         }
@@ -4371,6 +4387,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     }
 
     async fn send_ok_with_header(&mut self, header: u8, affected_rows: u64, last_insert_id: u64) -> Result<()> {
+        if header == 0x00 {
+            if let Some(unconfirmed) = crate::storage::replication_wait::take_unconfirmed() {
+                return self.send_error(1180, "HY000", &unconfirmed).await;
+            }
+        }
         let mut p = BytesMut::new();
         p.put_u8(header);
         write_lenenc_int(&mut p, affected_rows);

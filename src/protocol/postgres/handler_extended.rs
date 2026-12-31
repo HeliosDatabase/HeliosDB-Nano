@@ -2018,7 +2018,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                 fast_res
             } else {
                 let raw_res = if sync_wait {
-                    crate::storage::replication_wait::report_scope(async {
+                    let (out, unconfirmed) = crate::storage::replication_wait::report_scope_with_unconfirmed(async {
                         self.execute_row_returning_cached(
                             &statement,
                             exec_sql,
@@ -2027,7 +2027,12 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                             fast_select_prechecked,
                         )
                     })
-                    .await
+                    .await;
+                    if let Some(msg) = unconfirmed {
+                        Err(Error::transaction(msg))
+                    } else {
+                        out
+                    }
                 } else {
                     self.execute_row_returning_cached(
                         &statement,
@@ -2038,16 +2043,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                     )
                 };
                 self.prepared_statements.decoded_params_scratch = decoded;
-                let checked = if sync_wait {
-                    if let Some(unconfirmed) = crate::storage::replication_wait::take_unconfirmed() {
-                        Err(Error::transaction(unconfirmed))
-                    } else {
-                        raw_res
-                    }
-                } else {
-                    raw_res
-                };
-                checked.map(FusedRowOutcome::Rows)
+                raw_res.map(FusedRowOutcome::Rows)
             };
 
             let results = match exec_res {
@@ -2394,22 +2390,20 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                         }
                     };
                     if sync_wait {
-                        crate::storage::replication_wait::report_scope(run_with_retry_future).await
+                        let (out, unconfirmed) =
+                            crate::storage::replication_wait::report_scope_with_unconfirmed(run_with_retry_future)
+                                .await;
+                        if let Some(msg) = unconfirmed {
+                            Err(Error::transaction(msg))
+                        } else {
+                            out
+                        }
                     } else {
                         run_with_retry_future.await
                     }
                 }
             };
             self.prepared_statements.decoded_params_scratch = decoded;
-            let exec_res = if sync_wait {
-                if let Some(unconfirmed) = crate::storage::replication_wait::take_unconfirmed() {
-                    Err(Error::transaction(unconfirmed))
-                } else {
-                    exec_res
-                }
-            } else {
-                exec_res
-            };
             let affected = match exec_res {
                 Ok(n) => n,
                 Err(e) => {
