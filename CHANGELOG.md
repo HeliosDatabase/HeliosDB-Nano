@@ -5,7 +5,7 @@ All notable changes to HeliosDB Nano will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [5.6.1] - 2026-12-30
+## [5.6.1] - 2026-12-31
 
 ### Fixed
 - **Crash-safe external SST bulk `COPY` (`>= 16,384` rows) — affects `v5.3.1`–`v5.6.0` (`v5.2.1` unaffected):**
@@ -19,6 +19,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Previously, `DISCARD ALL`, `DISCARD TEMP`, and `DISCARD TEMPORARY` returned `CommandComplete` without dropping the session's `pg_temp_<pid>.*` temporary tables (breaking pooled-connection isolation when a pooler recycles connections via `DISCARD ALL`).
   - `DISCARD ALL`, `DISCARD TEMP`, and `DISCARD TEMPORARY` now drop every temporary table owned by the calling session (along with its indexes, owned `SERIAL`/`IDENTITY` sequences, triggers, constraints, statistics, and columnar sidecars), clear owned sequence `currval` entries, invalidate cached SQL plans/unnamed Parse templates (so prepared statements never return stale temp rows and permanent tables of the same name become visible again immediately), and reset `holds_temp_tables` once zero remain — leaving other sessions' temporary tables and permanent tables untouched.
   - `DISCARD ALL` and `DISCARD SEQUENCES` now reset session `lastval()` / `currval()` state; `DISCARD` statements are now accepted on the PostgreSQL extended query protocol (`Parse`/`Bind`/`Execute`); `DISCARD ALL` inside an active transaction block is refused with SQLSTATE `25001` (matching PostgreSQL, transitioning the transaction to aborted `25P02` without dropping temp tables or resetting session state); and any `DISCARD` inside an aborted transaction returns SQLSTATE `25P02`.
+- **Recursive CTEs with three or more anchor terms — affects `v5.6.0` (`v5.5.1` and earlier unaffected):**
+  - In `v5.6.0`, balanced `UNION` planning placed anchor term(s) inside the right-hand branch of the top `UNION` for `WITH RECURSIVE` queries with `>= 3` anchor terms (`UNION`, `UNION ALL`, `VALUES`, or recursive joins). The executor repeated those anchor term(s) on every recursion step (silent wrong rows; no error).
+  - **Fix:** Iteratively flatten top-level matching-`ALL` `UNION` nodes and split all non-recursive anchor terms ahead of the recursive term(s) before iteration (zero-clone fast path for standard 2-branch unions).
+  - **User action:** Recompute or refresh any tables or materialized views populated from `WITH RECURSIVE` queries with three or more anchor terms on `v5.6.0`.
+- **Synchronous / semi-synchronous standby confirmation across all fast paths and MySQL — affects `v5.0.0`–`v5.6.0`:**
+  - Under `sync_timeout_action = "fail"` with `min_acks` exceeding live standbys, PostgreSQL simple/extended fast paths could drop the nested `report_scope` unconfirmed-commit slot before checking it, and MySQL wire DML did not carry a `report_scope` slot, allowing the server to return success even when the standby acknowledgement timed out.
+  - **Fix:** Capture unconfirmed-commit notifications inside the task-local scope (`report_scope_with_unconfirmed`) on all PostgreSQL simple/extended fast paths (and verify `COPY FROM STDIN` routes through `send_command_complete`), and wrap MySQL wire statement execution in `report_scope` when synchronous wait is active (checking `take_unconfirmed()` before sending `OK`, returning error `1180` / `HY000`).
+  - **User action:** Writes confirmed without the required standby copy prior to upgrading to `v5.6.1` **cannot be identified afterwards**.
+- **Owned `SERIAL` / `IDENTITY` sequences and identity row counters advance atomically on `MERGE BRANCH` — affects `v5.6.0` (`v5.5.1` and earlier unaffected):**
+  - In `v5.6.0`, `MERGE BRANCH` did not advance row-counter-backed `SERIAL` / `IDENTITY` generators after a `TRUNCATE ... RESTART IDENTITY` on `main` or owned `SERIAL` / `IDENTITY` backing sequences past merged keys, causing duplicate-key errors on subsequent inserts.
+  - **Fix:** Inside `MERGE BRANCH`'s atomic commit transaction, restore merged-key row-counter advancement (staged in the transaction and applied to the live counter only on `WriteOutcome::Applied`) and advance owned `SERIAL` / `IDENTITY` backing sequences (walking partition parents to the root owning table) past the highest (or lowest for descending sequences) merged key value, invalidating the sequence cache only when `WriteOutcome::Applied` succeeds (aborted/conflicting merges leave generators unchanged).
+  - **User action:** To check and raise any sequence left behind after a `MERGE BRANCH` on `v5.6.0`:
+    - Check: `SELECT last_value, is_called FROM <seq>;` compared with `SELECT MAX(<col>) FROM <table>;`
+    - Fix: `SELECT setval('<seq>', COALESCE((SELECT MAX(<col>) FROM <table>), 1), true);` (or `ALTER SEQUENCE <seq> RESTART WITH <max_plus_1>;`).
 
 ## [5.6.0] - 2026-12-29
 
