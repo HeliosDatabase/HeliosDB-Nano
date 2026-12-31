@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **User action:** To check and raise any sequence left behind after a `MERGE BRANCH` on `v5.6.0`:
     - Check: `SELECT last_value, is_called FROM <seq>;` compared with `SELECT MAX(<col>) FROM <table>;`
     - Fix: `SELECT setval('<seq>', COALESCE((SELECT MAX(<col>) FROM <table>), 1), true);` (or `ALTER SEQUENCE <seq> RESTART WITH <max_plus_1>;`).
+- **Row-level security (RLS) reads table ownership solely from the privilege catalog — affects `v5.0.0`–`v5.6.0`:**
+  - **Scope:** Only databases using row-level security where a table changed owner (`ALTER TABLE ... OWNER TO`), or an owner role was dropped and recreated under the same name, or an owner role was renamed.
+  - **What could happen:** Previously, RLS read table ownership from a separate record written at `CREATE TABLE` time rather than from the privilege catalog. After an ownership transfer, role drop/recreation, or role rename, a former owner (or a newly created role with the same name) could still be treated as the table owner for RLS exemption and management checks, and stored view-owner records could fall out of sync on role rename.
+  - **Fix:** RLS now resolves table ownership solely from the privilege catalog (single source of truth), `ALTER ROLE ... RENAME TO` also updates stored view-owner records, and binary dump restores skip legacy `meta:relowner:` records.
+  - **User action:** Upgrade in place to `v5.6.1` (no migration or data conversion is needed; existing databases take effect immediately on open), and check whether former table owners still need any granted privileges on affected tables. If you cannot upgrade immediately, run `ALTER TABLE <table> FORCE ROW LEVEL SECURITY` as `postgres` (verified on `v5.6.0`; note this also enforces policies for the current table owner). Any table lacking an ownership record in the privilege catalog defaults to `postgres` as owner for RLS purposes (so a non-superuser creator without such a record would see fewer rows than before; all standard creation paths record the creator in the privilege catalog).
 
 ## [5.6.0] - 2026-12-29
 
