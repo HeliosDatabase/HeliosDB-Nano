@@ -38,7 +38,7 @@ pub mod view;
 pub use command::RlsCommand;
 pub use decide::{Decision, RlsIdentity};
 pub use record::{PolicyCommand, PolicyRecord, TableSecurity};
-pub use store::PolicyStore;
+pub use store::{PolicyStore, TableOwner};
 
 /// Does a policy decide which rows of `table` the app user of the running
 /// request may read? A path that hands out stored rows without a statement

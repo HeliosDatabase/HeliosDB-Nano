@@ -1583,11 +1583,13 @@ fn exec_alter_owner(storage: &StorageEngine, kind: &str, name: &str, word: &str,
         let owner = (!crate::rls::store::is_bootstrap_superuser(new_owner)).then(|| new_owner.to_string());
         crate::rls::view::change_owner(storage, name, owner)?;
     }
-    if new_owner == BOOTSTRAP_SUPERUSER {
-        catalog::clear_owner(&catalog, kind, name)
+    let clear_relowner_key = if kind == catalog::TABLE {
+        catalog.main_table_incarnation(name)?.map(crate::rls::record::owner_key)
     } else {
-        catalog::set_owner(&catalog, kind, name, new_owner)
-    }
+        None
+    };
+    let owner_opt = (new_owner != BOOTSTRAP_SUPERUSER).then_some(new_owner);
+    catalog.set_object_owner_atomic(kind, name, owner_opt, clear_relowner_key)
 }
 
 fn exec_rename_role(storage: &StorageEngine, name: &str, new_name: &str) -> Result<()> {

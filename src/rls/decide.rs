@@ -34,6 +34,10 @@ pub struct RlsIdentity {
     pub role: Option<Arc<str>>,
     /// No role, a bootstrap role, SUPERUSER or BYPASSRLS.
     pub exempt: bool,
+    /// True when running under a trust-mode operator login that names no
+    /// catalog role and has not overridden its role via `SET ROLE` /
+    /// `SET SESSION AUTHORIZATION`.
+    pub operator_login: bool,
     /// The tenant the session is bound to.
     pub tenant: Option<TenantContext>,
     /// That tenant has row security on.
@@ -48,6 +52,7 @@ impl RlsIdentity {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.role.as_deref().hash(&mut hasher);
         self.exempt.hash(&mut hasher);
+        self.operator_login.hash(&mut hasher);
         self.tenant_rls.hash(&mut hasher);
         match &self.tenant {
             Some(context) => {
@@ -108,7 +113,7 @@ impl PolicyStore {
             return Ok(Decision::Off);
         };
         let role = identity.role.as_deref();
-        let owner_exempt = !entry.security.forced && role.is_some() && entry.owner.as_deref() == role;
+        let owner_exempt = !entry.security.forced && entry.owner.matches(role, identity.operator_login);
         let by_table_switch = entry.security.enabled && !identity.exempt && !owner_exempt;
         let by_tenant = identity.tenant_rls && !entry.policies.is_empty();
         if !by_table_switch && !by_tenant {
@@ -161,6 +166,7 @@ mod tests {
         RlsIdentity {
             role: Some(Arc::from(name)),
             exempt: false,
+            operator_login: false,
             tenant: None,
             tenant_rls: false,
         }
@@ -244,6 +250,7 @@ mod tests {
         let bound = RlsIdentity {
             role: None,
             exempt: true,
+            operator_login: false,
             tenant: None,
             tenant_rls: true,
         };
@@ -268,5 +275,8 @@ mod tests {
         let mut exempt_alice = role("alice");
         exempt_alice.exempt = true;
         assert_ne!(alice.cache_salt(), exempt_alice.cache_salt());
+        let mut op_alice = role("alice");
+        op_alice.operator_login = true;
+        assert_ne!(alice.cache_salt(), op_alice.cache_salt());
     }
 }

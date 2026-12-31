@@ -1439,17 +1439,21 @@ impl TenantManager {
     /// the user of the request's token, else the session's login role; whether
     /// that role is exempt; and the tenant in force.
     pub fn rls_identity(&self) -> crate::rls::RlsIdentity {
-        let (role, exempt) = match crate::privileges::request::row_user() {
+        let (role, exempt, operator_login) = match crate::privileges::request::row_user() {
             // A request with a user's token: that user's role, whatever account
             // the request came in with, and never exempt.
-            Some(user) => (self.rls.token_role(&user).subject(), false),
+            Some(user) => (self.rls.token_role(&user).subject(), false, false),
             None => {
                 let role = self.rls.effective_role();
                 let exempt = match role.as_deref() {
                     None => true,
                     Some(role) => self.rls.role_is_exempt(role),
                 };
-                (role, exempt)
+                let operator_login = self
+                    .rls
+                    .storage()
+                    .is_some_and(|s| crate::rls::store::current_is_operator_login(s));
+                (role, exempt, operator_login)
             }
         };
         let tenant = self.effective_context();
@@ -1460,6 +1464,7 @@ impl TenantManager {
         crate::rls::RlsIdentity {
             role,
             exempt,
+            operator_login,
             tenant,
             tenant_rls,
         }

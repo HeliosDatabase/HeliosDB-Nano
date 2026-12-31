@@ -334,6 +334,15 @@ impl Snapshot {
             .map_or(BOOTSTRAP_SUPERUSER, String::as_str)
     }
 
+    /// The explicitly recorded owner of an object in the privilege catalog,
+    /// or `None` when no `OWNER` ACL entry exists (e.g. bootstrap superuser or
+    /// an operator-created table).
+    pub fn explicit_owner_of(&self, kind: &str, object: &str) -> Option<&str> {
+        self.owners
+            .get(&(kind.to_string(), object.to_string()))
+            .map(String::as_str)
+    }
+
     /// The roles granted directly to `member`.
     pub fn direct_memberships(&self, member: &str) -> &[Membership] {
         self.memberships.get(member).map_or(&[], Vec::as_slice)

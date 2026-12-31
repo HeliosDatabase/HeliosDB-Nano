@@ -1249,8 +1249,20 @@ impl<'a> Catalog<'a> {
         );
         ddl.put(Self::table_counter_key(table_name), &counter_value)?;
         ddl.put(Self::table_incarnation_key(table_name), &incarnation_value)?;
-        // Table ownership is stored solely in the privilege catalog (`meta:acl:owner:`)
-        // by `privileges::ownership::settle`; RLS reads from that single source.
+        // Catalog roles and bootstrap superusers store ownership solely in the
+        // privilege catalog (`meta:acl:owner:`). An operator login (a trust-mode
+        // login that names no catalog role) has no catalog owner entry, so
+        // record its creator name in `meta:relowner:{incarnation}` for RLS
+        // parity with v5.6.0; `ALTER OWNER` and `DROP ROLE` delete it atomically.
+        if !crate::sql::temp_tables::is_temp_key(table_name) {
+            if let crate::privileges::Principal::Role { name, operator: true } =
+                crate::privileges::access::current_principal(self.storage)
+            {
+                if !crate::rls::store::is_bootstrap_superuser(&name) && !is_reserved_role_name(&name) {
+                    ddl.put(crate::rls::record::owner_key(incarnation), name.as_bytes())?;
+                }
+            }
+        }
         if !ddl.is_journalled() {
             let history = Self::history_purge_lock(table_name);
             self.purge_version_history_locked(table_name)?;
@@ -8590,6 +8602,14 @@ impl<'a> Catalog<'a> {
     pub fn delete_role(&self, name: &str) -> Result<()> {
         let mut ddl = super::DdlBatch::new(self.storage);
         ddl.delete(Self::role_key(name));
+        // Clear any stale legacy `meta:relowner:{id}` records pointing at this
+        // role name so a dropped role can never regain ownership as an operator
+        // login under trust authentication.
+        for (suffix, bytes) in self.storage.meta_blobs_with_prefix(crate::rls::record::OWNER_PREFIX)? {
+            if bytes.as_slice() == name.as_bytes() {
+                ddl.delete(format!("{}{}", crate::rls::record::OWNER_PREFIX, suffix).into_bytes());
+            }
+        }
         ddl.on_commit_engine(|s| s.bump_schema_generation());
         ddl.commit()?.wait_replicated();
         Ok(())
@@ -8736,6 +8756,43 @@ impl<'a> Catalog<'a> {
         let mut ddl = super::DdlBatch::new(self.storage);
         for acl in acls {
             ddl.delete(Self::acl_key(&acl.object_type, &acl.object_name, &acl.grantee));
+        }
+        ddl.on_commit_engine(|s| s.bump_schema_generation());
+        ddl.commit()?.wait_replicated();
+        Ok(())
+    }
+
+    /// Atomically replace (or clear, when `new_owner` is `None`) an object's
+    /// `OWNER` ACL record(s) and optionally delete a legacy `meta:relowner:{id}`
+    /// key in the same `DdlBatch`.
+    pub fn set_object_owner_atomic(
+        &self,
+        object_type: &str,
+        object_name: &str,
+        new_owner: Option<&str>,
+        clear_relowner_key: Option<Vec<u8>>,
+    ) -> Result<()> {
+        let composite = crate::privileges::catalog::kind_object(object_type, object_name);
+        let mut ddl = super::DdlBatch::new(self.storage);
+        for record in self.list_acls()? {
+            if record.object_type == crate::privileges::catalog::OWNER && record.object_name == composite {
+                ddl.delete(Self::acl_key(&record.object_type, &record.object_name, &record.grantee));
+            }
+        }
+        if let Some(owner) = new_owner {
+            let record = AclRecord {
+                object_type: crate::privileges::catalog::OWNER.to_string(),
+                object_name: composite.clone(),
+                grantee: owner.to_string(),
+                grantor: owner.to_string(),
+                privileges: vec![("OWNER".to_string(), true)],
+            };
+            let key = Self::acl_key(crate::privileges::catalog::OWNER, &composite, owner);
+            let value = Self::encode_tagged(ACL_MAGIC, ACL_FORMAT_VERSION, &record, "ACL")?;
+            ddl.put(key, &value)?;
+        }
+        if let Some(key) = clear_relowner_key {
+            ddl.delete(key);
         }
         ddl.on_commit_engine(|s| s.bump_schema_generation());
         ddl.commit()?.wait_replicated();

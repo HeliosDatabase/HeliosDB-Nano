@@ -26,6 +26,37 @@ use crate::{Error, Result};
 /// Key family of the table incarnation ids (`storage::catalog`).
 const INCARNATION_PREFIX: &str = "meta:table_incarnation:";
 
+/// Who owns a table for row-level security.
+///
+/// The privilege catalog (`meta:acl:owner:`) is authoritative whenever it holds
+/// an owner record. Only when it has none may a legacy `meta:relowner:{id}`
+/// record grant creator ownership — and only when the recorded name is not a
+/// catalog role (nor a bootstrap/reserved role) and the session is an operator
+/// login without `SET ROLE` / `SET SESSION AUTHORIZATION`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TableOwner {
+    /// Bootstrap superuser (or cleared/unattributed owner).
+    #[default]
+    Bootstrap,
+    /// Explicit owner recorded in the privilege catalog (`meta:acl:owner:`).
+    CatalogRole(String),
+    /// Creator recorded in `meta:relowner:{id}` for a trust-mode operator login
+    /// that names no catalog role.
+    OperatorCreator(String),
+}
+
+impl TableOwner {
+    /// Whether `role` (running with `operator_login`) owns this table.
+    #[inline]
+    pub fn matches(&self, role: Option<&str>, operator_login: bool) -> bool {
+        match (self, role) {
+            (Self::CatalogRole(owner), Some(r)) => !operator_login && owner == r,
+            (Self::OperatorCreator(creator), Some(r)) => operator_login && creator == r,
+            _ => false,
+        }
+    }
+}
+
 /// Everything known about one table.
 #[derive(Debug, Default)]
 pub struct TableEntry {
@@ -33,8 +64,8 @@ pub struct TableEntry {
     pub name: String,
     /// ENABLE / FORCE.
     pub security: TableSecurity,
-    /// The role that created the table; `None` is the bootstrap superuser.
-    pub owner: Option<String>,
+    /// The table's owner classification.
+    pub owner: TableOwner,
     /// Its policies, by name.
     pub policies: Vec<Arc<PolicyRecord>>,
     /// Policy expressions already turned into plan expressions, by their text.
@@ -59,12 +90,7 @@ impl TableEntry {
         self.policies.iter().find(|p| p.name == name)
     }
 
-    fn with_parts(
-        name: &str,
-        security: TableSecurity,
-        owner: Option<String>,
-        policies: Vec<Arc<PolicyRecord>>,
-    ) -> Self {
+    fn with_parts(name: &str, security: TableSecurity, owner: TableOwner, policies: Vec<Arc<PolicyRecord>>) -> Self {
         Self {
             name: name.to_string(),
             security,
@@ -246,11 +272,13 @@ impl PolicyStore {
 
         struct Parts {
             security: TableSecurity,
+            legacy_relowner: Option<Vec<u8>>,
             policies: Vec<Arc<PolicyRecord>>,
         }
         fn part<'a>(parts: &'a mut HashMap<String, Parts>, table: &str) -> &'a mut Parts {
             parts.entry(table.to_string()).or_insert_with(|| Parts {
                 security: TableSecurity::default(),
+                legacy_relowner: None,
                 policies: Vec::new(),
             })
         }
@@ -279,11 +307,18 @@ impl PolicyStore {
             policy.table.clone_from(&table);
             part(&mut parts, &table).policies.push(Arc::new(policy));
         }
+        for (suffix, bytes) in storage.meta_blobs_with_prefix(OWNER_PREFIX)? {
+            let Some(table) = record::parse_incarnation(&suffix).and_then(|i| by_incarnation.get(&i)) else {
+                continue;
+            };
+            if let Some(found) = parts.get_mut(table) {
+                found.legacy_relowner = Some(bytes);
+            }
+        }
         let priv_snapshot = crate::privileges::catalog::snapshot(storage)?;
         let mut tables = HashMap::with_capacity(parts.len());
         for (name, mut found) in parts {
-            let owner_name = priv_snapshot.owner_of(crate::privileges::catalog::TABLE, &name);
-            let owner = (!is_bootstrap_superuser(owner_name)).then(|| owner_name.to_string());
+            let owner = resolve_table_owner(&priv_snapshot, &name, found.legacy_relowner.as_deref());
             found.policies.sort_by(|a, b| a.name.cmp(&b.name));
             tables.insert(
                 name.clone(),
@@ -418,7 +453,7 @@ impl PolicyStore {
         } else {
             tables.insert(
                 table.to_string(),
-                Arc::new(TableEntry::with_parts(table, security, None, policies)),
+                Arc::new(TableEntry::with_parts(table, security, TableOwner::Bootstrap, policies)),
             );
         }
         let active = tables.values().any(|t| t.security.enabled || !t.policies.is_empty());
@@ -542,12 +577,69 @@ pub(crate) fn read_tables(storage: &StorageEngine) -> Result<HashMap<String, Arc
     Ok(PolicyStore::load(storage)?.tables)
 }
 
-/// The role that owns `table`, read from the privilege catalog (single source
-/// of truth); `None` for the bootstrap superuser.
-pub(crate) fn table_owner(storage: &StorageEngine, table: &str) -> Result<Option<String>> {
+fn resolve_table_owner(
+    priv_snapshot: &crate::privileges::catalog::Snapshot,
+    table: &str,
+    legacy_relowner: Option<&[u8]>,
+) -> TableOwner {
+    if let Some(owner) = priv_snapshot.explicit_owner_of(crate::privileges::catalog::TABLE, table) {
+        return if is_bootstrap_superuser(owner) {
+            TableOwner::Bootstrap
+        } else {
+            TableOwner::CatalogRole(owner.to_string())
+        };
+    }
+    if let Some(bytes) = legacy_relowner {
+        let creator = String::from_utf8_lossy(bytes);
+        if !creator.is_empty()
+            && !is_bootstrap_superuser(&creator)
+            && !crate::storage::is_reserved_role_name(&creator)
+            && !priv_snapshot.role_exists(&creator)
+        {
+            return TableOwner::OperatorCreator(creator.into_owned());
+        }
+    }
+    TableOwner::Bootstrap
+}
+
+/// True when the current session/request is authenticated as a trust-mode
+/// operator login that names no catalog role and has not switched role via
+/// `SET ROLE` / `SET SESSION AUTHORIZATION`.
+///
+/// Re-checks `priv_snapshot.role_exists` so a connection opened before
+/// `CREATE ROLE <name>` immediately loses operator status (and never matches
+/// `OperatorCreator` or blocks `CatalogRole` ownership after `ALTER OWNER`).
+/// Never upgrades a catalog-role session (`operator: false`) to `true`.
+pub(crate) fn current_is_operator_login(storage: &StorageEngine) -> bool {
+    match crate::privileges::access::current_principal(storage) {
+        crate::privileges::Principal::Role { name, operator: true } => {
+            !is_bootstrap_superuser(&name)
+                && !crate::storage::is_reserved_role_name(&name)
+                && !crate::privileges::catalog::snapshot(storage)
+                    .map(|s| s.role_exists(&name))
+                    .unwrap_or(true)
+        }
+        _ => false,
+    }
+}
+
+/// The role that owns `table`: authoritative privilege catalog when present,
+/// otherwise the operator-creator record (`meta:relowner:{id}`) only when it
+/// names no catalog or bootstrap/reserved role.
+pub(crate) fn table_owner(storage: &StorageEngine, table: &str) -> Result<TableOwner> {
     let priv_snapshot = crate::privileges::catalog::snapshot(storage)?;
-    let owner = priv_snapshot.owner_of(crate::privileges::catalog::TABLE, table);
-    Ok((!is_bootstrap_superuser(owner)).then(|| owner.to_string()))
+    let legacy = if priv_snapshot
+        .explicit_owner_of(crate::privileges::catalog::TABLE, table)
+        .is_none()
+    {
+        match storage.catalog().main_table_incarnation(table)? {
+            Some(incarnation) => storage.get(&record::owner_key(incarnation))?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    Ok(resolve_table_owner(&priv_snapshot, table, legacy.as_deref()))
 }
 
 /// The role the running statement acts as for row-level security.

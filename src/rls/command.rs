@@ -306,7 +306,8 @@ fn require_owner(storage: &StorageEngine, table: &str) -> Result<()> {
         return Ok(());
     }
     let role = store::effective_role_for(Some(storage));
-    if store::table_owner(storage, table)?.as_deref() == role.as_deref() {
+    let operator_login = store::current_is_operator_login(storage);
+    if store::table_owner(storage, table)?.matches(role.as_deref(), operator_login) {
         return Ok(());
     }
     // "row-level security" in the text is what makes this SQLSTATE 42501.

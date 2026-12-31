@@ -763,11 +763,22 @@ impl<'a> Rewriter<'a> {
             None => true,
             Some(role) => self.db.tenant_manager.policy_store().role_is_exempt(role),
         };
+        let operator_login = match owner {
+            None => false,
+            Some(role) => {
+                !crate::rls::store::is_bootstrap_superuser(role)
+                    && !crate::storage::is_reserved_role_name(role)
+                    && !crate::privileges::catalog::snapshot(&self.db.storage)
+                        .map(|s| s.role_exists(role))
+                        .unwrap_or(true)
+            }
+        };
         Rewriter {
             db: self.db,
             identity: RlsIdentity {
                 role: owner.map(Arc::from),
                 exempt,
+                operator_login,
                 tenant: self.identity.tenant.clone(),
                 tenant_rls: self.identity.tenant_rls,
             },
