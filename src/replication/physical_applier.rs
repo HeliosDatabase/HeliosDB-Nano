@@ -3889,5 +3889,69 @@ mod tests {
             assert_eq!(art.find_column_index("alpha", "v").as_deref(), Some("reloc_idx"));
             assert!(art.find_column_index("beta", "v").is_none());
         }
+
+        /// Applying a replicated `pending_sst:` put or delete (for example,
+        /// cleanup emitted when a primary finishes a pending bulk import at
+        /// startup) must neither trigger a full derived-state rebuild nor try
+        /// to ingest a staged SST file absent on the standby.
+        #[test]
+        fn pending_sst_put_and_delete_do_not_rebuild_or_ingest_missing_file() {
+            let primary = Primary::new(&[
+                "CREATE TABLE docs (id INT PRIMARY KEY, v TEXT)",
+                "INSERT INTO docs VALUES (1, 'hello')",
+            ]);
+            let standby = primary.standby("standby", None);
+            let before = standby.applier.stats();
+            assert_eq!(before.full_rebuilds, 0);
+            assert_eq!(before.unknown_keys, 0);
+            assert!(!before.derived_state_suspect);
+
+            let intent = crate::storage::sst_bulk_copy::PendingSstIntent {
+                id: "standby-noop-1".to_string(),
+                filename: "hdb_copy_sst_missing_on_standby.sst".to_string(),
+                table_name: "docs".to_string(),
+                first_row_id: 2,
+                last_row_id: 16_385,
+                commit_ts: None,
+            };
+            let key = crate::storage::sst_bulk_copy::pending_sst_key(&intent.id);
+            let val = bincode::serialize(&intent).unwrap();
+
+            let mut put_batch = WriteBatch::default();
+            put_batch.put(&key, &val);
+            primary
+                .database
+                .storage
+                .write_gate()
+                .write(&primary.raw, put_batch, None)
+                .unwrap();
+            for b in primary.groups_after(standby.cursor()) {
+                standby.applier.apply(&b).unwrap();
+            }
+            let after_put = standby.applier.stats();
+            assert_eq!(after_put.full_rebuilds, 0);
+            assert_eq!(after_put.unknown_keys, 0);
+            assert!(!after_put.derived_state_suspect);
+            assert_eq!(after_put.rebuilds, before.rebuilds);
+            assert!(standby.engine.get_row_by_pk("docs", &Value::Int4(1)).unwrap().is_some());
+
+            let mut del_batch = WriteBatch::default();
+            del_batch.delete(&key);
+            primary
+                .database
+                .storage
+                .write_gate()
+                .write(&primary.raw, del_batch, None)
+                .unwrap();
+            for b in primary.groups_after(standby.cursor()) {
+                standby.applier.apply(&b).unwrap();
+            }
+            let after_del = standby.applier.stats();
+            assert_eq!(after_del.full_rebuilds, 0);
+            assert_eq!(after_del.unknown_keys, 0);
+            assert!(!after_del.derived_state_suspect);
+            assert_eq!(after_del.rebuilds, before.rebuilds);
+            assert!(standby.engine.get_row_by_pk("docs", &Value::Int4(1)).unwrap().is_some());
+        }
     }
 }
