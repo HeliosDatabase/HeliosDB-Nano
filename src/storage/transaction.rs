@@ -5613,9 +5613,9 @@ impl Transaction {
             let batch = batch_opt.unwrap_or_default();
             if has_pending_sst_commit {
                 #[cfg(test)]
-                if let Err(err) = super::sst_bulk_copy::fault_hooks::run(
-                    super::sst_bulk_copy::fault_hooks::Site::BeforeBatchWrite,
-                ) {
+                if let Err(err) =
+                    super::sst_bulk_copy::fault_hooks::run(super::sst_bulk_copy::fault_hooks::Site::BeforeBatchWrite)
+                {
                     return Err(self.abort_partial_commit(commit_ts, err));
                 }
                 for sc in &mut sst_copies {
@@ -5650,8 +5650,8 @@ impl Transaction {
         };
         let mut result = result;
         if result.is_err() && has_pending_sst_commit {
-            let definitely_unwritten = attempt
-                .is_none_or(|a| a.outcome() != super::write_outcome::WriteOutcome::Unknown);
+            let definitely_unwritten =
+                attempt.is_none_or(|a| a.outcome() != super::write_outcome::WriteOutcome::Unknown);
             if definitely_unwritten {
                 for (intent_key, staged_path) in &pending_sst_intents {
                     if matches!(self.db.get(intent_key), Ok(None)) {
@@ -5662,9 +5662,8 @@ impl Transaction {
         }
         if result.is_ok() && has_pending_sst_commit {
             #[cfg(test)]
-            let hook_res = super::sst_bulk_copy::fault_hooks::run(
-                super::sst_bulk_copy::fault_hooks::Site::AfterBatchBeforeIngest,
-            );
+            let hook_res =
+                super::sst_bulk_copy::fault_hooks::run(super::sst_bulk_copy::fault_hooks::Site::AfterBatchBeforeIngest);
             #[cfg(not(test))]
             let hook_res: Result<()> = Ok(());
             if let Err(err) = hook_res {

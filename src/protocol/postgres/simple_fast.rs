@@ -655,18 +655,19 @@ where
                 {
                     let sync_wait = crate::storage::replication_wait::sync_wait_active();
                     if sync_wait {
-                        let (out, unconfirmed) = crate::storage::replication_wait::report_scope_with_unconfirmed(async {
-                            super::handler::run_guarded(|| {
-                                self.database
-                                    .try_pgwire_in_txn_fast_select_literal_with_schema(
-                                        self.session_id,
-                                        &handles,
-                                        trimmed,
-                                    )
-                                    .transpose()
+                        let (out, unconfirmed) =
+                            crate::storage::replication_wait::report_scope_with_unconfirmed(async {
+                                super::handler::run_guarded(|| {
+                                    self.database
+                                        .try_pgwire_in_txn_fast_select_literal_with_schema(
+                                            self.session_id,
+                                            &handles,
+                                            trimmed,
+                                        )
+                                        .transpose()
+                                })
                             })
-                        })
-                        .await;
+                            .await;
                         if let Some(msg) = unconfirmed {
                             Err(Error::transaction(msg))
                         } else {
@@ -682,18 +683,19 @@ where
                 } else if self.transaction_status == TransactionStatus::Idle && !self.implicit_transaction {
                     let sync_wait = crate::storage::replication_wait::sync_wait_active();
                     if sync_wait {
-                        let (out, unconfirmed) = crate::storage::replication_wait::report_scope_with_unconfirmed(async {
-                            super::handler::run_guarded(|| {
-                                self.database
-                                    .try_pgwire_autocommit_fast_select_literal_with_schema(
-                                        self.session_id,
-                                        &handles,
-                                        trimmed,
-                                    )
-                                    .transpose()
+                        let (out, unconfirmed) =
+                            crate::storage::replication_wait::report_scope_with_unconfirmed(async {
+                                super::handler::run_guarded(|| {
+                                    self.database
+                                        .try_pgwire_autocommit_fast_select_literal_with_schema(
+                                            self.session_id,
+                                            &handles,
+                                            trimmed,
+                                        )
+                                        .transpose()
+                                })
                             })
-                        })
-                        .await;
+                            .await;
                         if let Some(msg) = unconfirmed {
                             Err(Error::transaction(msg))
                         } else {
@@ -727,13 +729,14 @@ where
                 let exec_res: Result<Option<u64>> = if self.transaction_status == TransactionStatus::InTransaction {
                     let (template_sql, params) = parse_update_pk_literals(trimmed)?;
                     if sync_wait {
-                        let (out, unconfirmed) = crate::storage::replication_wait::report_scope_with_unconfirmed(async {
-                            super::handler::run_guarded(|| {
-                                self.execute_in_txn_dml_seeding_plan(&handles, &template_sql, &params)
-                                    .transpose()
+                        let (out, unconfirmed) =
+                            crate::storage::replication_wait::report_scope_with_unconfirmed(async {
+                                super::handler::run_guarded(|| {
+                                    self.execute_in_txn_dml_seeding_plan(&handles, &template_sql, &params)
+                                        .transpose()
+                                })
                             })
-                        })
-                        .await;
+                            .await;
                         if let Some(msg) = unconfirmed {
                             Err(Error::transaction(msg))
                         } else {
@@ -828,13 +831,14 @@ where
                 let exec_res: Result<Option<u64>> = if self.transaction_status == TransactionStatus::InTransaction {
                     let (template_sql, params) = parse_insert_simple_literals(trimmed)?;
                     if sync_wait {
-                        let (out, unconfirmed) = crate::storage::replication_wait::report_scope_with_unconfirmed(async {
-                            super::handler::run_guarded(|| {
-                                self.execute_in_txn_dml_seeding_plan(&handles, &template_sql, &params)
-                                    .transpose()
+                        let (out, unconfirmed) =
+                            crate::storage::replication_wait::report_scope_with_unconfirmed(async {
+                                super::handler::run_guarded(|| {
+                                    self.execute_in_txn_dml_seeding_plan(&handles, &template_sql, &params)
+                                        .transpose()
+                                })
                             })
-                        })
-                        .await;
+                            .await;
                         if let Some(msg) = unconfirmed {
                             Err(Error::transaction(msg))
                         } else {

@@ -8205,45 +8205,48 @@ impl<'a> Executor<'a> {
 
                     *self.recursive_base_scan_cache.borrow_mut() = Some(std::collections::HashMap::new());
                     let rec_res = (|| -> Result<()> {
-                        let split_terms: Option<(std::borrow::Cow<'_, LogicalPlan>, std::borrow::Cow<'_, LogicalPlan>)> =
-                            match cte_plan.as_ref() {
-                                LogicalPlan::Union { all: root_all, .. } => {
-                                    let root_all = *root_all;
-                                    let mut leaves: Vec<&LogicalPlan> = Vec::new();
-                                    let mut stack: Vec<&LogicalPlan> = vec![cte_plan.as_ref()];
-                                    while let Some(node) = stack.pop() {
-                                        if let LogicalPlan::Union { left, right, all } = node {
-                                            if *all == root_all {
-                                                stack.push(right.as_ref());
-                                                stack.push(left.as_ref());
-                                                continue;
-                                            }
+                        let split_terms: Option<(
+                            std::borrow::Cow<'_, LogicalPlan>,
+                            std::borrow::Cow<'_, LogicalPlan>,
+                        )> = match cte_plan.as_ref() {
+                            LogicalPlan::Union { all: root_all, .. } => {
+                                let root_all = *root_all;
+                                let mut leaves: Vec<&LogicalPlan> = Vec::new();
+                                let mut stack: Vec<&LogicalPlan> = vec![cte_plan.as_ref()];
+                                while let Some(node) = stack.pop() {
+                                    if let LogicalPlan::Union { left, right, all } = node {
+                                        if *all == root_all {
+                                            stack.push(right.as_ref());
+                                            stack.push(left.as_ref());
+                                            continue;
                                         }
-                                        leaves.push(node);
                                     }
-                                    match leaves
-                                        .iter()
-                                        .position(|leaf| Self::plan_references_cte_name(leaf, cte_name))
-                                    {
-                                        Some(1) if leaves.len() == 2 => {
-                                            Some((std::borrow::Cow::Borrowed(leaves[0]), std::borrow::Cow::Borrowed(leaves[1])))
-                                        }
-                                        Some(first_rec) if first_rec > 0 => {
-                                            let anchor = LogicalPlan::balanced_union(
-                                                leaves[..first_rec].iter().map(|p| (*p).clone()).collect(),
-                                                root_all,
-                                            );
-                                            let rec = LogicalPlan::balanced_union(
-                                                leaves[first_rec..].iter().map(|p| (*p).clone()).collect(),
-                                                root_all,
-                                            );
-                                            Some((std::borrow::Cow::Owned(anchor), std::borrow::Cow::Owned(rec)))
-                                        }
-                                        _ => None,
-                                    }
+                                    leaves.push(node);
                                 }
-                                _ => None,
-                            };
+                                match leaves
+                                    .iter()
+                                    .position(|leaf| Self::plan_references_cte_name(leaf, cte_name))
+                                {
+                                    Some(1) if leaves.len() == 2 => Some((
+                                        std::borrow::Cow::Borrowed(leaves[0]),
+                                        std::borrow::Cow::Borrowed(leaves[1]),
+                                    )),
+                                    Some(first_rec) if first_rec > 0 => {
+                                        let anchor = LogicalPlan::balanced_union(
+                                            leaves[..first_rec].iter().map(|p| (*p).clone()).collect(),
+                                            root_all,
+                                        );
+                                        let rec = LogicalPlan::balanced_union(
+                                            leaves[first_rec..].iter().map(|p| (*p).clone()).collect(),
+                                            root_all,
+                                        );
+                                        Some((std::borrow::Cow::Owned(anchor), std::borrow::Cow::Owned(rec)))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
 
                         self.add_cte(CteData {
                             name: cte_name.clone(),
