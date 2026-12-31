@@ -193,7 +193,10 @@ async fn semi_sync_with_min_acks_two_and_one_standby_warns_or_fails_but_the_comm
     };
     assert_not_confirmed(
         "pg simple UPDATE",
-        reader.batch_execute("UPDATE t SET id = 4 WHERE id = 3").await.unwrap_err(),
+        reader
+            .batch_execute("UPDATE t SET id = 4 WHERE id = 3")
+            .await
+            .unwrap_err(),
     );
     assert_not_confirmed(
         "pg simple DELETE",
@@ -380,17 +383,21 @@ async fn merge_branch_releases_sequence_stripes_before_sync_standby_wait() {
         .unwrap();
     writer.batch_execute("CREATE BRANCH b_ms").await.unwrap();
     writer.batch_execute("USE BRANCH b_ms").await.unwrap();
-    writer.batch_execute("INSERT INTO ms_t VALUES ('b1', 50)").await.unwrap();
+    writer
+        .batch_execute("INSERT INTO ms_t VALUES ('b1', 50)")
+        .await
+        .unwrap();
     writer.batch_execute("USE BRANCH main").await.unwrap();
 
     // Pause standby so MERGE BRANCH blocks waiting for synchronous replication ACK.
     standby.pause();
     let merge_client = connect(p.pg_p).await;
-    let merge_task = tokio::spawn(async move {
-        merge_client.batch_execute("MERGE BRANCH b_ms INTO main").await
-    });
+    let merge_task = tokio::spawn(async move { merge_client.batch_execute("MERGE BRANCH b_ms INTO main").await });
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(!merge_task.is_finished(), "MERGE BRANCH should be waiting for paused standby");
+    assert!(
+        !merge_task.is_finished(),
+        "MERGE BRANCH should be waiting for paused standby"
+    );
 
     // While MERGE BRANCH waits on the standby, both the merged table's sequence AND
     // another sequence must answer `nextval()` promptly (stripes already released).

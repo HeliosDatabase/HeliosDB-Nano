@@ -27,8 +27,7 @@ fn seeded() -> Arc<EmbeddedDatabase> {
         .unwrap();
     db.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON docs TO alice, bob")
         .unwrap();
-    db.execute("GRANT CREATE ON SCHEMA public TO alice, bob")
-        .unwrap();
+    db.execute("GRANT CREATE ON SCHEMA public TO alice, bob").unwrap();
     db.execute("INSERT INTO docs VALUES (1, 'alice'), (2, 'alice'), (3, 'bob')")
         .unwrap();
     db.execute("ALTER TABLE docs ENABLE ROW LEVEL SECURITY").unwrap();

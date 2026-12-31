@@ -122,7 +122,13 @@ mod parallel_agg {
         assert_eq!(rows.len(), GROUPS as usize, "{table} group count");
         let mut actual: Vec<(String, i64, i64)> = rows
             .iter()
-            .map(|r| (to_str(&r.values[0]).to_string(), to_i64(&r.values[1]), to_i64(&r.values[2])))
+            .map(|r| {
+                (
+                    to_str(&r.values[0]).to_string(),
+                    to_i64(&r.values[1]),
+                    to_i64(&r.values[2]),
+                )
+            })
             .collect();
         actual.sort_by(|a, b| a.0.cmp(&b.0));
         let mut expected: Vec<(String, i64, i64)> = (0..GROUPS as usize)
@@ -141,7 +147,13 @@ mod parallel_agg {
         assert_eq!(rows.len(), GROUPS as usize);
         let mut actual: Vec<(String, i64, i64)> = rows
             .iter()
-            .map(|r| (to_str(&r.values[0]).to_string(), to_i64(&r.values[1]), to_i64(&r.values[2])))
+            .map(|r| {
+                (
+                    to_str(&r.values[0]).to_string(),
+                    to_i64(&r.values[1]),
+                    to_i64(&r.values[2]),
+                )
+            })
             .collect();
         actual.sort_by(|a, b| a.0.cmp(&b.0));
         let mut expected: Vec<(String, i64, i64)> = (0..GROUPS as usize)

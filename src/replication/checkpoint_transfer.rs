@@ -730,8 +730,7 @@ impl OnlineCheckpointExport {
             .prefix("nano-checkpoint-")
             .tempdir_in(&parent.path)?;
         let path = lease.path().join("checkpoint");
-        crate::storage::sst_bulk_copy::ensure_no_pending_sst_ingests(db)
-            .map_err(|e| invalid(e.to_string()))?;
+        crate::storage::sst_bulk_copy::ensure_no_pending_sst_ingests(db).map_err(|e| invalid(e.to_string()))?;
         Checkpoint::new(db)?.create_checkpoint(&path)?;
         // The pinned Checkpoint API omits external IDENTITY and Nano markers.
         // Written before any writable open of the copy: RocksDB would invent

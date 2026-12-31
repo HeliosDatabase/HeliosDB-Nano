@@ -1213,9 +1213,7 @@ impl SessionScopedState {
         }
         let prefix = format!("{temp_schema}.");
         let mut map = self.seq_currval.write();
-        map.retain(|name, _| {
-            !name.starts_with(&prefix) && !dropped_sequences.iter().any(|dropped| dropped == name)
-        });
+        map.retain(|name, _| !name.starts_with(&prefix) && !dropped_sequences.iter().any(|dropped| dropped == name));
         let present = !map.is_empty();
         drop(map);
         self.seq_currval_present.store(present, Ordering::Relaxed);

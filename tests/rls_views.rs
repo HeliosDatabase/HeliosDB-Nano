@@ -254,8 +254,7 @@ fn the_owner_of_the_base_table_reads_the_materialized_view_unfiltered() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
     db.execute("CREATE ROLE alice LOGIN").unwrap();
     db.execute("CREATE ROLE bob LOGIN").unwrap();
-    db.execute("GRANT CREATE ON SCHEMA public TO alice, bob")
-        .unwrap();
+    db.execute("GRANT CREATE ON SCHEMA public TO alice, bob").unwrap();
     let alice = session(&db, "alice");
     let bob = session(&db, "bob");
     db.execute_for_session(alice, "CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT)")
@@ -461,8 +460,7 @@ fn a_union_all_of_branches_that_each_keep_the_column_is_accepted() {
          SELECT id, owner FROM docs WHERE dept = 'eng' UNION ALL SELECT id, owner FROM docs WHERE dept = 'ops'",
     )
     .unwrap();
-    db.execute("GRANT SELECT ON both_depts TO alice, bob, auditor")
-        .unwrap();
+    db.execute("GRANT SELECT ON both_depts TO alice, bob, auditor").unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM both_depts"), vec![1, 2]);
 }
 

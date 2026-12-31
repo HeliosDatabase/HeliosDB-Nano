@@ -317,7 +317,10 @@ fn rowstore_text_group_count_sum_fast_path_preserves_nulls() {
     db.execute("INSERT INTO orders_g VALUES (5, 'none', NULL)").unwrap();
 
     let rows = db
-        .query("SELECT status, COUNT(*), SUM(amount) FROM orders_g GROUP BY status", &[])
+        .query(
+            "SELECT status, COUNT(*), SUM(amount) FROM orders_g GROUP BY status",
+            &[],
+        )
         .unwrap();
 
     let mut actual: Vec<Vec<Value>> = rows.into_iter().map(|r| r.values).collect();

@@ -60,7 +60,8 @@ fn db() -> EmbeddedDatabase {
         .unwrap();
     db.execute("GRANT SELECT ON shown TO bob").unwrap();
     db.execute("CREATE VIEW plain AS SELECT id FROM docs").unwrap();
-    db.execute("GRANT SELECT ON docs, shown, plain TO bob, curator").unwrap();
+    db.execute("GRANT SELECT ON docs, shown, plain TO bob, curator")
+        .unwrap();
     db
 }
 

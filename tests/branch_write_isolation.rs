@@ -1744,12 +1744,7 @@ fn identity_sequence_advances_on_merge_and_not_on_conflict() {
     db.execute("MERGE BRANCH b_ok INTO main").unwrap();
     ok(&db, family, "INSERT INTO npk_t (k) VALUES ($1)", &[s("after_ok")]);
     assert_eq!(
-        ids(&rows(
-            &db,
-            family,
-            "SELECT seq_no FROM npk_t WHERE k = 'after_ok'",
-            &[]
-        )),
+        ids(&rows(&db, family, "SELECT seq_no FROM npk_t WHERE k = 'after_ok'", &[])),
         vec![21],
         "applied merge must advance owned SERIAL sequence past 20"
     );
@@ -2333,11 +2328,14 @@ fn merge_branch_does_not_race_parallel_nextval_on_inc_or_dec_sequence() {
         let tbl = format!("r_inc_{round}");
         db.execute(&format!("CREATE SEQUENCE {seq} INCREMENT BY 1 START 1 CACHE 100"))
             .unwrap();
-        db.execute(&format!("CREATE TABLE {tbl} (k TEXT PRIMARY KEY, s INT DEFAULT nextval('{seq}'))"))
-            .unwrap();
+        db.execute(&format!(
+            "CREATE TABLE {tbl} (k TEXT PRIMARY KEY, s INT DEFAULT nextval('{seq}'))"
+        ))
+        .unwrap();
         db.execute(&format!("ALTER SEQUENCE {seq} OWNED BY {tbl}.s")).unwrap();
         let main_tbl = format!("r_inc_main_{round}");
-        db.execute(&format!("CREATE TABLE {main_tbl} (s INT PRIMARY KEY)")).unwrap();
+        db.execute(&format!("CREATE TABLE {main_tbl} (s INT PRIMARY KEY)"))
+            .unwrap();
 
         let b = format!("bi_{round}");
         db.execute(&format!("CREATE BRANCH {b}")).unwrap();
@@ -2369,7 +2367,10 @@ fn merge_branch_does_not_race_parallel_nextval_on_inc_or_dec_sequence() {
             if worker.is_finished() {
                 break;
             }
-            assert!(Instant::now() < deadline, "timed out waiting for parallel INSERT worker (inc round {round})");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for parallel INSERT worker (inc round {round})"
+            );
             std::thread::yield_now();
         }
         if !worker.is_finished() {
@@ -2377,7 +2378,10 @@ fn merge_branch_does_not_race_parallel_nextval_on_inc_or_dec_sequence() {
         }
         stop.store(true, Ordering::Release);
         worker.join().unwrap();
-        assert!(done_count.load(Ordering::Acquire) > 0, "expected parallel INSERTs (inc round {round})");
+        assert!(
+            done_count.load(Ordering::Acquire) > 0,
+            "expected parallel INSERTs (inc round {round})"
+        );
     }
 
     // 2. Decreasing owned sequence.
@@ -2389,11 +2393,14 @@ fn merge_branch_does_not_race_parallel_nextval_on_inc_or_dec_sequence() {
             "CREATE SEQUENCE {seq} INCREMENT BY -1 START -1 MINVALUE -1000000 MAXVALUE -1 CACHE 100"
         ))
         .unwrap();
-        db.execute(&format!("CREATE TABLE {tbl} (k TEXT PRIMARY KEY, s INT DEFAULT nextval('{seq}'))"))
-            .unwrap();
+        db.execute(&format!(
+            "CREATE TABLE {tbl} (k TEXT PRIMARY KEY, s INT DEFAULT nextval('{seq}'))"
+        ))
+        .unwrap();
         db.execute(&format!("ALTER SEQUENCE {seq} OWNED BY {tbl}.s")).unwrap();
         let main_tbl = format!("r_dec_main_{round}");
-        db.execute(&format!("CREATE TABLE {main_tbl} (s INT PRIMARY KEY)")).unwrap();
+        db.execute(&format!("CREATE TABLE {main_tbl} (s INT PRIMARY KEY)"))
+            .unwrap();
 
         let b = format!("bd_{round}");
         db.execute(&format!("CREATE BRANCH {b}")).unwrap();
@@ -2425,7 +2432,10 @@ fn merge_branch_does_not_race_parallel_nextval_on_inc_or_dec_sequence() {
             if worker.is_finished() {
                 break;
             }
-            assert!(Instant::now() < deadline, "timed out waiting for parallel INSERT worker (dec round {round})");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for parallel INSERT worker (dec round {round})"
+            );
             std::thread::yield_now();
         }
         if !worker.is_finished() {
@@ -2433,7 +2443,10 @@ fn merge_branch_does_not_race_parallel_nextval_on_inc_or_dec_sequence() {
         }
         stop.store(true, Ordering::Release);
         worker.join().unwrap();
-        assert!(done_count.load(Ordering::Acquire) > 0, "expected parallel INSERTs (dec round {round})");
+        assert!(
+            done_count.load(Ordering::Acquire) > 0,
+            "expected parallel INSERTs (dec round {round})"
+        );
     }
 }
 
@@ -2547,9 +2560,7 @@ fn first_nextval_during_merge_on_unsettled_sequence_does_not_deadlock() {
     let nextval_thread = std::thread::spawn(move || {
         let mut min_val = i64::MAX;
         for _ in 0..10 {
-            let (rows, _) = db_n
-                .query_with_columns("SELECT nextval('dl_u_s_seq')")
-                .unwrap();
+            let (rows, _) = db_n.query_with_columns("SELECT nextval('dl_u_s_seq')").unwrap();
             if let Some(heliosdb_nano::Value::Int8(v)) = rows[0].values.first() {
                 min_val = min_val.min(*v);
             }
@@ -2565,8 +2576,14 @@ fn first_nextval_during_merge_on_unsettled_sequence_does_not_deadlock() {
     while (!nextval_thread.is_finished() || !merge_thread.is_finished()) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(nextval_thread.is_finished(), "first nextval deadlocked during MERGE BRANCH");
-    assert!(merge_thread.is_finished(), "MERGE BRANCH deadlocked during first nextval");
+    assert!(
+        nextval_thread.is_finished(),
+        "first nextval deadlocked during MERGE BRANCH"
+    );
+    assert!(
+        merge_thread.is_finished(),
+        "MERGE BRANCH deadlocked during first nextval"
+    );
     let min_val = nextval_thread.join().unwrap();
     merge_thread.join().unwrap();
     assert!(min_val >= 1001, "expected unsettled nextval >= 1001, got {min_val}");

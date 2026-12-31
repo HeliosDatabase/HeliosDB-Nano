@@ -657,7 +657,10 @@ fn test_only_path_modules_are_skipped_but_production_paths_refuse() -> std::io::
             "expected resolved #[path] target in scan for: {declaration}"
         );
     }
-    std::fs::write(&lib, "#[cfg_attr(feature = \"server\", path = \"real.rs\")]\nmod renamed;\n")?;
+    std::fs::write(
+        &lib,
+        "#[cfg_attr(feature = \"server\", path = \"real.rs\")]\nmod renamed;\n",
+    )?;
     assert!(std::panic::catch_unwind(|| compiled_sources(root.path())).is_err());
     Ok(())
 }

@@ -253,11 +253,17 @@ async fn discard_forms_drop_temp_tables_indexes_sequences_and_plans_on_simple_an
                 &a.simple("INSERT INTO t1 (v) VALUES (42), (43)").await,
                 &format!("{stmt} {mode} insert a.t1"),
             );
-            assert_eq!(first_column(&a.simple("SELECT v FROM t1 ORDER BY id").await), vec!["42", "43"]);
+            assert_eq!(
+                first_column(&a.simple("SELECT v FROM t1 ORDER BY id").await),
+                vec!["42", "43"]
+            );
             assert_eq!(first_column(&a.simple("SELECT currval('t1_id_seq')").await), vec!["2"]);
             assert_eq!(first_column(&a.simple("SELECT lastval()").await), vec!["2"]);
 
-            assert_ok(&b.simple("CREATE TEMP TABLE t1 (id SERIAL, v INT)").await, "create b.t1");
+            assert_ok(
+                &b.simple("CREATE TEMP TABLE t1 (id SERIAL, v INT)").await,
+                "create b.t1",
+            );
             assert_ok(&b.simple("INSERT INTO t1 (v) VALUES (999)").await, "insert b.t1");
 
             // Prepare both a wire named statement and an SQL PREPARE statement referencing t1.
@@ -381,11 +387,15 @@ async fn discard_unshadows_permanent_table_and_preserves_its_sequence() {
 
     let mut setup = Raw::connect(addr).await;
     assert_ok(
-        &setup.simple("CREATE TABLE shadow_t (id SERIAL PRIMARY KEY, v TEXT)").await,
+        &setup
+            .simple("CREATE TABLE shadow_t (id SERIAL PRIMARY KEY, v TEXT)")
+            .await,
         "create permanent shadow_t",
     );
     assert_ok(
-        &setup.simple("INSERT INTO shadow_t (v) VALUES ('perm_1'), ('perm_2')").await,
+        &setup
+            .simple("INSERT INTO shadow_t (v) VALUES ('perm_1'), ('perm_2')")
+            .await,
         "insert permanent shadow_t",
     );
     drop(setup);

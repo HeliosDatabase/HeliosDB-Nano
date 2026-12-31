@@ -130,12 +130,8 @@ pub fn sync_sst_file_and_dir(path: &Path) -> Result<()> {
                 parent.display()
             ))
         })?;
-        dir.sync_all().map_err(|e| {
-            Error::storage(format!(
-                "Failed to fsync SST staging dir {}: {e}",
-                parent.display()
-            ))
-        })?;
+        dir.sync_all()
+            .map_err(|e| Error::storage(format!("Failed to fsync SST staging dir {}: {e}", parent.display())))?;
     }
     Ok(())
 }
@@ -233,8 +229,8 @@ pub fn encode_pending_sst_intent(
         commit_ts,
     };
     let key = pending_sst_key(&id);
-    let val = serde_json::to_vec(&intent)
-        .map_err(|e| Error::storage(format!("Failed to encode pending SST intent: {e}")))?;
+    let val =
+        serde_json::to_vec(&intent).map_err(|e| Error::storage(format!("Failed to encode pending SST intent: {e}")))?;
     Ok((key, val))
 }
 
@@ -310,8 +306,7 @@ pub fn complete_pending_sst_cleanup(
 }
 
 fn validate_intent_filename(filename: &str) -> Result<()> {
-    let valid_prefix =
-        filename.starts_with(STAGED_BULK_SST_PREFIX) || filename.starts_with(LEGACY_BULK_SST_PREFIX);
+    let valid_prefix = filename.starts_with(STAGED_BULK_SST_PREFIX) || filename.starts_with(LEGACY_BULK_SST_PREFIX);
     if filename.is_empty()
         || !valid_prefix
         || !Path::new(filename)

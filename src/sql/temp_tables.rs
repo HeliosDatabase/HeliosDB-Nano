@@ -351,7 +351,10 @@ pub fn sweep_orphaned_temp_tables(storage: &crate::storage::StorageEngine) -> us
 /// at all, and the teardown runs after the session's own thread-locals are
 /// gone. Reading through the filter here would have made both reclaim paths
 /// silently no-ops, which is the failure mode this whole item is about.
-fn drop_temp_tables_matching_with_seqs<F>(storage: &crate::storage::StorageEngine, mut wanted: F) -> (usize, Vec<String>)
+fn drop_temp_tables_matching_with_seqs<F>(
+    storage: &crate::storage::StorageEngine,
+    mut wanted: F,
+) -> (usize, Vec<String>)
 where
     F: FnMut(&str) -> bool,
 {

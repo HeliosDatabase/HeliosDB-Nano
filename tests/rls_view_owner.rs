@@ -194,8 +194,7 @@ fn every_shape_of_read_goes_through_the_owner() {
     // As the source of a write.
     db.execute("CREATE TABLE copy_text (id INT PRIMARY KEY)").unwrap();
     db.execute("CREATE TABLE copy_params (id INT PRIMARY KEY)").unwrap();
-    db.execute("GRANT INSERT ON copy_text, copy_params TO alice")
-        .unwrap();
+    db.execute("GRANT INSERT ON copy_text, copy_params TO alice").unwrap();
     assert_eq!(
         db.execute_for_session(alice, "INSERT INTO copy_text SELECT id FROM eng_docs")
             .unwrap(),
@@ -250,8 +249,7 @@ fn the_owner_of_the_table_is_exempt_through_its_view_unless_the_table_is_forced(
     let db = EmbeddedDatabase::new_in_memory().unwrap();
     db.execute("CREATE ROLE alice LOGIN").unwrap();
     db.execute("CREATE ROLE bob LOGIN").unwrap();
-    db.execute("GRANT CREATE ON SCHEMA public TO alice, bob")
-        .unwrap();
+    db.execute("GRANT CREATE ON SCHEMA public TO alice, bob").unwrap();
     let alice = session(&db, "alice");
     let bob = session(&db, "bob");
     db.execute_for_session(alice, "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT)")
