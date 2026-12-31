@@ -65,6 +65,18 @@ const EXCLUDED: &[(&str, &str)] = &[
         "src/replication/checkpoint_transfer.rs",
         "operates on staging databases it opened itself, never on an engine's store",
     ),
+    (
+        "src/shard/map.rs",
+        "mark_unconfirmed_in_db writes the shard map flag on a bare &DB before StorageEngine opens",
+    ),
+    (
+        "src/storage/redo_scan.rs",
+        "redo crash-recovery replay runs on a bare &DB during StorageEngine::open before WriteGate exists",
+    ),
+    (
+        "src/storage/sst_bulk_copy.rs",
+        "bulk external SST ingestion runs during commit/recovery on a bare &DB and on isolated scratch DBs",
+    ),
 ];
 
 /// Every `rocksdb::DB` method that changes the store's keys. Longest names
@@ -389,9 +401,15 @@ fn compiled_sources(root: &Path) -> BTreeSet<PathBuf> {
         if !seen.insert(file.clone()) {
             continue;
         }
-        let code = code_only(&read(&file));
+        let raw = read(&file);
+        let code = code_only(&raw);
         let mask = test_mask(&code);
         let dir = module_dir(&file);
+        let attr_base = if file.file_name().is_some_and(|n| n == "mod.rs") {
+            dir.clone()
+        } else {
+            file.parent().map_or_else(|| dir.clone(), Path::to_path_buf)
+        };
         let mut overridden: BTreeSet<String> = BTreeSet::new();
         let mut handled_attrs: BTreeSet<usize> = BTreeSet::new();
         for caps in path_mod.captures_iter(&code) {
@@ -399,9 +417,10 @@ fn compiled_sources(root: &Path) -> BTreeSet<PathBuf> {
             if mask[full.start()] {
                 continue;
             }
-            let rel = caps.get(1).expect("path literal").as_str();
+            let rel_match = caps.get(1).expect("path literal");
+            let rel = &raw[rel_match.start()..rel_match.end()];
             let name = caps.get(2).expect("module name").as_str();
-            let target = dir.join(rel);
+            let target = attr_base.join(rel);
             assert!(
                 target.is_file(),
                 "{}: #[path = \"{rel}\"] mod {name}; does not resolve to {}",
@@ -625,15 +644,20 @@ fn test_only_path_modules_are_skipped_but_production_paths_refuse() -> std::io::
         1
     );
 
-    // An explicit production path must fail closed, even if its target exists;
-    // it must never silently remove a possible raw writer from the walk.
+    // Plain `#[path = "real.rs"]` now resolves and includes `real.rs` in the scan;
+    // `#[cfg_attr(..., path = "...")]` still fails closed.
     for declaration in [
         "#[path = \"real.rs\"]\nmod renamed;\n",
         "#[cfg(feature = \"server\")]\n#[path = \"real.rs\"]\nmod renamed;\n",
-        "#[cfg_attr(feature = \"server\", path = \"real.rs\")]\nmod renamed;\n",
     ] {
         std::fs::write(&lib, declaration)?;
-        assert!(std::panic::catch_unwind(|| compiled_sources(root.path())).is_err());
+        let scanned = compiled_sources(root.path());
+        assert!(
+            scanned.contains(&root.path().join("src/real.rs")),
+            "expected resolved #[path] target in scan for: {declaration}"
+        );
     }
+    std::fs::write(&lib, "#[cfg_attr(feature = \"server\", path = \"real.rs\")]\nmod renamed;\n")?;
+    assert!(std::panic::catch_unwind(|| compiled_sources(root.path())).is_err());
     Ok(())
 }

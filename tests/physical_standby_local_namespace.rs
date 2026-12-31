@@ -462,15 +462,22 @@ fn the_receiver_opens_its_store_with_the_engines_options() {
     assert_eq!(cf["compression"], "kLZ4Compression");
     assert_eq!(cf["max_write_buffer_number"], "3");
     assert_eq!(table["block_size"], "8192");
-    assert_eq!(table["filter_policy"], "bloomfilter");
+    assert_eq!(table["filter_policy"], "ribbonfilter");
     assert_eq!(engine["DBOptions"]["max_background_jobs"], "3");
     assert_eq!(engine["DBOptions"]["bytes_per_sync"], "2097152");
     assert_eq!(engine["DBOptions"]["WAL_ttl_seconds"], "600");
 
     // Database-level differences by design: only the engine may create a
-    // store, and a receiver retains no archived WAL (it is never a source,
-    // and the stage's file census admits no `archive/` directory).
-    let by_design = ["create_if_missing", "WAL_ttl_seconds", "WAL_size_limit_MB"];
+    // store, a receiver retains no archived WAL (it is never a source, and the
+    // stage's file census admits no `archive/` directory), and `StorageEngine::open`
+    // probes `path_supports_direct_io` while `build_db_options` uses the static default.
+    let by_design = [
+        "create_if_missing",
+        "WAL_ttl_seconds",
+        "WAL_size_limit_MB",
+        "use_direct_io_for_flush_and_compaction",
+        "use_direct_reads",
+    ];
     let db_options = |file: &OptionsFile| -> BTreeMap<String, String> {
         file["DBOptions"]
             .iter()

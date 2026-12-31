@@ -318,7 +318,7 @@ const SITES: &[(&str, &str, usize, Scan)] = &[
         "src/storage/sst_bulk_copy.rs",
         "inspect_legacy_bulk_sst",
         1,
-        Scan::OwnStore("isolated scratch DB inspecting a single legacy hdb_bulk_*.sst file"),
+        Scan::TotalOrder,
     ),
     // Unit-test helper over a plain RocksDB store opened without a prefix extractor.
     (
@@ -380,29 +380,6 @@ const SITES: &[(&str, &str, usize, Scan)] = &[
         "mismatched_persistent_reopen_fences_only_its_table_without_downgrade_or_repair_writes",
         1,
         Scan::TotalOrder,
-    ),
-    // The sync change log (`src/sync` is not compiled: `// pub mod sync;`).
-    ("src/sync/change_log.rs", "query", 1, Scan::TotalOrder),
-    ("src/sync/change_log.rs", "compact", 1, Scan::TotalOrder),
-    ("src/sync/change_log.rs", "get_stats", 1, Scan::TotalOrder),
-    ("src/sync/change_log.rs", "reset", 1, Scan::TotalOrder),
-    (
-        "src/sync/offline_queue.rs",
-        "drain",
-        1,
-        Scan::OwnStore("OfflineQueue's private queue store, Options::default(); src/sync is not compiled"),
-    ),
-    (
-        "src/sync/offline_queue.rs",
-        "count",
-        1,
-        Scan::OwnStore("OfflineQueue's private queue store, Options::default(); src/sync is not compiled"),
-    ),
-    (
-        "src/sync/offline_queue.rs",
-        "clear",
-        1,
-        Scan::OwnStore("OfflineQueue's private queue store, Options::default(); src/sync is not compiled"),
     ),
 ];
 
@@ -645,8 +622,41 @@ fn sites(file: &str, src: &str) -> Vec<Site> {
                     .flatten()
                     .and_then(|options| options.get(1))
             })
-            .map(|name| name.as_str());
+            .map(|name| name.as_str().to_string())
+            .or_else(|| {
+                // Recognize `let <mode_var> = ... IteratorMode::Start ...; ... iterator_opt(<mode_var>, <opts_var>)`
+                // inside the same function body.
+                let (_, body) = function?;
+                let body_code = &code[body.clone()];
+                let rel_start = start.checked_sub(body.start)?;
+                let before = &body_code[..rel_start];
+                let let_re = Regex::new(r"\blet\s+([A-Za-z_][A-Za-z0-9_]*)\s*=").ok()?;
+                let mode_var = let_re
+                    .captures_iter(before)
+                    .last()
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str())?;
+                let mode_esc = regex::escape(mode_var);
+                let assign_re = Regex::new(&format!(r"\blet\s+{mode_esc}\s*=[^;]*\z")).ok()?;
+                if !assign_re.is_match(before) {
+                    return None;
+                }
+                let call_re = Regex::new(&format!(
+                    r"\.\s*(?:iterator_opt|iterator_cf_opt)\s*\(\s*(?:&?\s*[A-Za-z_][A-Za-z0-9_.]*\s*,\s*)?{mode_esc}\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)"
+                ))
+                .ok()?;
+                let cf_first_re = Regex::new(&format!(
+                    r"\.\s*iterator_cf_opt\s*\(\s*&?\s*[A-Za-z_][A-Za-z0-9_.]*\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*{mode_esc}\s*\)"
+                ))
+                .ok()?;
+                call_re
+                    .captures(body_code)
+                    .or_else(|| cf_first_re.captures(body_code))
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().to_string())
+            });
         let total_order = options_name
+            .as_deref()
             .and_then(|name| {
                 let (_, body) = function?;
                 let set = Regex::new(&format!(
@@ -768,7 +778,7 @@ fn the_scan_reaches_the_known_sites() {
     for (file, function) in [
         ("src/storage/sst_bulk_copy.rs", "inspect_legacy_bulk_sst"),
         ("src/replication/physical.rs", "highest_logical_entry"),
-        ("src/sync/offline_queue.rs", "drain"),
+        ("src/storage/engine.rs", "reencrypt_sealed_values_step"),
     ] {
         assert!(
             all.iter()
@@ -816,6 +826,17 @@ fn rust_rocksdb_order_unset(db: &DB, cf: &ColumnFamily) {
     let read = ReadOptions::default();
     let _ = db.iterator_cf_opt(cf, read, IteratorMode::End);
 }
+fn indirect_mode_total(db: &DB, flag: bool) {
+    let mut read = ReadOptions::default();
+    read.set_total_order_seek(true);
+    let mode = if flag { IteratorMode::Start } else { IteratorMode::End };
+    let _ = db.iterator_opt(mode, read);
+}
+fn indirect_mode_unset(db: &DB, flag: bool) {
+    let read = ReadOptions::default();
+    let mode = if flag { IteratorMode::Start } else { IteratorMode::End };
+    let _ = db.iterator_opt(mode, read);
+}
 "##;
     let found: Vec<(usize, Option<String>, String, bool)> = sites("crafted.rs", src)
         .into_iter()
@@ -835,6 +856,10 @@ fn rust_rocksdb_order_unset(db: &DB, cf: &ColumnFamily) {
                 "End".to_string(),
                 false
             ),
+            (40, Some("indirect_mode_total".to_string()), "Start".to_string(), true),
+            (40, Some("indirect_mode_total".to_string()), "End".to_string(), true),
+            (45, Some("indirect_mode_unset".to_string()), "Start".to_string(), false),
+            (45, Some("indirect_mode_unset".to_string()), "End".to_string(), false),
         ]
     );
 }

@@ -122,7 +122,7 @@ mod parallel_agg {
         assert_eq!(rows.len(), GROUPS as usize, "{table} group count");
         let mut actual: Vec<(String, i64, i64)> = rows
             .iter()
-            .map(|r| (to_str(&r.values[0]), to_i64(&r.values[1]), to_i64(&r.values[2])))
+            .map(|r| (to_str(&r.values[0]).to_string(), to_i64(&r.values[1]), to_i64(&r.values[2])))
             .collect();
         actual.sort_by(|a, b| a.0.cmp(&b.0));
         let mut expected: Vec<(String, i64, i64)> = (0..GROUPS as usize)
@@ -139,11 +139,16 @@ mod parallel_agg {
             )
             .unwrap();
         assert_eq!(rows.len(), GROUPS as usize);
-        for (g, row) in rows.iter().enumerate() {
-            assert_eq!(to_str(&row.values[0]), format!("g{g}"));
-            assert_eq!(to_i64(&row.values[1]), exp_grp_min_age[g], "{table} g{g} MIN(age)");
-            assert_eq!(to_i64(&row.values[2]), exp_grp_max_age[g], "{table} g{g} MAX(age)");
-        }
+        let mut actual: Vec<(String, i64, i64)> = rows
+            .iter()
+            .map(|r| (to_str(&r.values[0]).to_string(), to_i64(&r.values[1]), to_i64(&r.values[2])))
+            .collect();
+        actual.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut expected: Vec<(String, i64, i64)> = (0..GROUPS as usize)
+            .map(|g| (format!("g{g}"), exp_grp_min_age[g], exp_grp_max_age[g]))
+            .collect();
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(actual, expected, "{table} grouped MIN/MAX");
 
         // 4) Filtered ungrouped (row-store general path; columnar driver path).
         let rows = db
@@ -168,10 +173,16 @@ mod parallel_agg {
             exp_filter_grp[(i % GROUPS) as usize] += 1;
         }
         assert_eq!(rows.len(), GROUPS as usize);
-        for (g, row) in rows.iter().enumerate() {
-            assert_eq!(to_str(&row.values[0]), format!("g{g}"));
-            assert_eq!(to_i64(&row.values[1]), exp_filter_grp[g], "{table} filtered g{g} COUNT");
-        }
+        let mut actual: Vec<(String, i64)> = rows
+            .iter()
+            .map(|r| (to_str(&r.values[0]).to_string(), to_i64(&r.values[1])))
+            .collect();
+        actual.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut expected: Vec<(String, i64)> = (0..GROUPS as usize)
+            .map(|g| (format!("g{g}"), exp_filter_grp[g]))
+            .collect();
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(actual, expected, "{table} filtered grouped COUNT");
 
         // 6) DISTINCT stays correct (bails to the serial path by design).
         let rows = db

@@ -159,7 +159,7 @@ fn a_materialized_view_that_keeps_the_policy_column_is_filtered() {
         .unwrap();
     db.execute("CREATE MATERIALIZED VIEW mv_star AS SELECT * FROM docs")
         .unwrap();
-    db.execute("GRANT SELECT ON mv_plain, mv_filtered, mv_star TO alice, bob, auditor")
+    db.execute("GRANT SELECT ON mv_plain, mv_filtered, mv_star, __mv_mv_plain TO alice, bob, auditor")
         .unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM mv_plain"), vec![1, 2]);
     assert_eq!(ids(&db, bob, "SELECT id FROM mv_plain"), vec![3, 4]);
@@ -189,6 +189,7 @@ fn a_grouped_materialized_view_is_filtered_when_the_column_is_a_grouping_key() {
     let (db, alice, bob) = db();
     db.execute("CREATE MATERIALIZED VIEW per_owner AS SELECT owner, count(*) AS n FROM docs GROUP BY owner")
         .unwrap();
+    db.execute("GRANT SELECT ON per_owner TO alice, bob, auditor").unwrap();
     assert_eq!(ids(&db, alice, "SELECT n FROM per_owner"), vec![2]);
     assert_eq!(ids(&db, bob, "SELECT n FROM per_owner"), vec![2]);
     assert_eq!(db.query("SELECT n FROM per_owner", &[]).unwrap().len(), 3);
@@ -196,7 +197,7 @@ fn a_grouped_materialized_view_is_filtered_when_the_column_is_a_grouping_key() {
         "CREATE MATERIALIZED VIEW per_owner_dept AS SELECT owner, dept, count(*) AS n FROM docs GROUP BY owner, dept",
     )
     .unwrap();
-    db.execute("GRANT SELECT ON per_owner, per_owner_dept TO alice, bob, auditor")
+    db.execute("GRANT SELECT ON per_owner_dept TO alice, bob, auditor")
         .unwrap();
     assert_eq!(ids(&db, alice, "SELECT n FROM per_owner_dept"), vec![1, 1]);
 }
@@ -253,6 +254,8 @@ fn the_owner_of_the_base_table_reads_the_materialized_view_unfiltered() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
     db.execute("CREATE ROLE alice LOGIN").unwrap();
     db.execute("CREATE ROLE bob LOGIN").unwrap();
+    db.execute("GRANT CREATE ON SCHEMA public TO alice, bob")
+        .unwrap();
     let alice = session(&db, "alice");
     let bob = session(&db, "bob");
     db.execute_for_session(alice, "CREATE TABLE docs (id INT PRIMARY KEY, owner TEXT)")
@@ -436,15 +439,17 @@ fn a_window_partitioned_by_the_column_a_distinct_and_a_sort_are_accepted() {
         "CREATE MATERIALIZED VIEW ranked AS          SELECT id, owner, row_number() OVER (PARTITION BY owner ORDER BY id) AS n FROM docs",
     )
     .unwrap();
+    db.execute("GRANT SELECT ON ranked TO alice, bob, auditor").unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM ranked"), vec![1, 2]);
     assert_eq!(ids(&db, bob, "SELECT n FROM ranked"), vec![1, 2]);
     db.execute("CREATE MATERIALIZED VIEW owner_depts AS SELECT DISTINCT owner, dept FROM docs")
         .unwrap();
+    db.execute("GRANT SELECT ON owner_depts TO alice, bob, auditor")
+        .unwrap();
     assert_eq!(ids(&db, alice, "SELECT count(*) FROM owner_depts"), vec![2]);
     db.execute("CREATE MATERIALIZED VIEW sorted AS SELECT id, owner FROM docs ORDER BY id DESC")
         .unwrap();
-    db.execute("GRANT SELECT ON ranked, owner_depts, sorted TO alice, bob, auditor")
-        .unwrap();
+    db.execute("GRANT SELECT ON sorted TO alice, bob, auditor").unwrap();
     assert_eq!(ids(&db, bob, "SELECT id FROM sorted"), vec![3, 4]);
 }
 

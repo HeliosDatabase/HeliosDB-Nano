@@ -27,6 +27,8 @@ fn seeded() -> Arc<EmbeddedDatabase> {
         .unwrap();
     db.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON docs TO alice, bob")
         .unwrap();
+    db.execute("GRANT CREATE ON SCHEMA public TO alice, bob")
+        .unwrap();
     db.execute("INSERT INTO docs VALUES (1, 'alice'), (2, 'alice'), (3, 'bob')")
         .unwrap();
     db.execute("ALTER TABLE docs ENABLE ROW LEVEL SECURITY").unwrap();
@@ -264,6 +266,7 @@ async fn a_view_with_its_owners_rights_is_read_as_its_owner() {
     let db = seeded();
     db.execute("CREATE VIEW all_ids WITH (security_invoker = false) AS SELECT id FROM docs")
         .unwrap();
+    db.execute("GRANT SELECT ON all_ids TO alice, bob").unwrap();
     let (port, server) = serve(db).await;
     let alice = connect(port, "alice").await;
     let bob = connect(port, "bob").await;
@@ -292,6 +295,10 @@ async fn a_view_with_its_owners_rights_is_read_as_its_owner() {
     // compares with the current user, who is the reader.
     alice
         .simple_query("CREATE VIEW through_alice WITH (security_invoker = false) AS SELECT id FROM docs")
+        .await
+        .unwrap();
+    alice
+        .simple_query("GRANT SELECT ON through_alice TO bob")
         .await
         .unwrap();
     assert_eq!(

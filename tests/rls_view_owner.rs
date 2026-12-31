@@ -81,6 +81,8 @@ fn seed(db: &EmbeddedDatabase) {
         .unwrap();
     db.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON docs, tags TO alice, bob, curator, auditor")
         .unwrap();
+    db.execute("GRANT CREATE ON SCHEMA public TO alice, bob, curator")
+        .unwrap();
     db.execute("INSERT INTO tags VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')")
         .unwrap();
     db.execute("ALTER TABLE docs ENABLE ROW LEVEL SECURITY").unwrap();
@@ -192,6 +194,8 @@ fn every_shape_of_read_goes_through_the_owner() {
     // As the source of a write.
     db.execute("CREATE TABLE copy_text (id INT PRIMARY KEY)").unwrap();
     db.execute("CREATE TABLE copy_params (id INT PRIMARY KEY)").unwrap();
+    db.execute("GRANT INSERT ON copy_text, copy_params TO alice")
+        .unwrap();
     assert_eq!(
         db.execute_for_session(alice, "INSERT INTO copy_text SELECT id FROM eng_docs")
             .unwrap(),
@@ -246,6 +250,8 @@ fn the_owner_of_the_table_is_exempt_through_its_view_unless_the_table_is_forced(
     let db = EmbeddedDatabase::new_in_memory().unwrap();
     db.execute("CREATE ROLE alice LOGIN").unwrap();
     db.execute("CREATE ROLE bob LOGIN").unwrap();
+    db.execute("GRANT CREATE ON SCHEMA public TO alice, bob")
+        .unwrap();
     let alice = session(&db, "alice");
     let bob = session(&db, "bob");
     db.execute_for_session(alice, "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT)")
@@ -339,6 +345,8 @@ fn replacing_or_recreating_the_view_without_the_option_gives_the_readers_rights_
     assert_eq!(ids(&db, alice, "SELECT id FROM every_doc"), vec![1, 2, 3, 4, 5]);
     db.execute("DROP VIEW every_doc").unwrap();
     db.execute("CREATE VIEW every_doc AS SELECT id, dept FROM docs")
+        .unwrap();
+    db.execute("GRANT SELECT ON every_doc TO alice, bob, curator, auditor")
         .unwrap();
     assert_eq!(ids(&db, alice, "SELECT id FROM every_doc"), vec![1, 2]);
 }
@@ -440,6 +448,9 @@ fn a_dump_carries_the_option() {
     restored
         .execute_sql_script(&script)
         .unwrap_or_else(|e| panic!("sql restore failed: {e}\n----\n{script}"));
+    restored
+        .execute("GRANT SELECT ON docs, every_doc, eng_docs, my_docs TO alice, bob, curator, auditor")
+        .unwrap();
     let alice = session(&restored, "alice");
     // Each restored view keeps its owner: every_doc the bootstrap superuser,
     // eng_docs curator. (Before: the restoring role owned both, and eng_docs
@@ -455,6 +466,9 @@ fn a_dump_carries_the_option() {
         restored.execute(&format!("CREATE ROLE {role} LOGIN")).unwrap();
     }
     restored.restore_from_dump(&binary_path).unwrap();
+    restored
+        .execute("GRANT SELECT ON docs, every_doc, eng_docs, my_docs TO alice, bob, curator, auditor")
+        .unwrap();
     let alice = session(&restored, "alice");
     assert_eq!(ids(&restored, alice, "SELECT id FROM every_doc"), vec![1, 2, 3, 4, 5]);
     assert_eq!(ids(&restored, alice, "SELECT id FROM eng_docs"), vec![1, 3, 5]);
@@ -466,9 +480,9 @@ fn a_database_without_such_a_view_is_not_affected() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
     seed(&db);
     db.execute("CREATE VIEW my_docs AS SELECT id FROM docs").unwrap();
-    db.execute("GRANT SELECT ON every_doc, eng_docs, my_docs TO alice, bob, curator, auditor")
-        .unwrap();
     db.execute("CREATE VIEW named WITH (security_invoker = true) AS SELECT id FROM docs")
+        .unwrap();
+    db.execute("GRANT SELECT ON my_docs, named TO alice, bob, curator, auditor")
         .unwrap();
     let alice = session(&db, "alice");
     assert_eq!(ids(&db, alice, "SELECT id FROM my_docs"), vec![1, 2]);

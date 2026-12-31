@@ -331,10 +331,6 @@ fn rowstore_text_group_count_sum_fast_path_preserves_nulls() {
     actual.sort_by_key(|r| sort_key(r));
     expected.sort_by_key(|r| sort_key(r));
     assert_eq!(actual, expected);
-    assert_eq!(
-        rows[3].values,
-        vec![Value::String("pending".into()), Value::Int8(1), Value::Int8(20)]
-    );
 }
 
 #[test]

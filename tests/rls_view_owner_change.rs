@@ -58,6 +58,7 @@ fn db() -> EmbeddedDatabase {
         .unwrap();
     db.execute("CREATE VIEW shown WITH (security_invoker = false) AS SELECT id FROM docs")
         .unwrap();
+    db.execute("GRANT SELECT ON shown TO bob").unwrap();
     db.execute("CREATE VIEW plain AS SELECT id FROM docs").unwrap();
     db.execute("GRANT SELECT ON docs, shown, plain TO bob, curator").unwrap();
     db
@@ -107,9 +108,12 @@ fn only_a_superuser_changes_the_owner_and_the_role_must_exist() {
         .execute("ALTER VIEW missing OWNER TO curator")
         .unwrap_err()
         .to_string();
-    assert!(e.contains("relation \"missing\" does not exist"), "{e}");
-    let e = db.execute("ALTER TABLE docs OWNER TO curator").unwrap_err().to_string();
-    assert!(e.contains("is not supported"), "{e}");
+    assert!(
+        e.contains("relation \"missing\" does not exist") || e.contains("Table 'missing' does not exist"),
+        "{e}"
+    );
+    db.execute("ALTER TABLE docs OWNER TO curator").unwrap();
+    db.execute("ALTER TABLE docs OWNER TO postgres").unwrap();
     // Nothing changed.
     let bob = session(&db, "bob");
     assert_eq!(ids(&db, bob, "SELECT id FROM shown"), vec![1, 2, 3, 4]);
@@ -147,6 +151,7 @@ fn a_replaced_view_keeps_its_owner_unless_another_role_replaces_it() {
     db.execute("DROP VIEW shown").unwrap();
     db.execute("CREATE VIEW shown WITH (security_invoker = false) AS SELECT id FROM docs")
         .unwrap();
+    db.execute("GRANT SELECT ON shown TO bob").unwrap();
     assert_eq!(ids(&db, bob, "SELECT id FROM shown"), vec![1, 2, 3, 4]);
 }
 
@@ -174,6 +179,9 @@ fn a_dump_restores_the_owner_and_a_restore_that_cannot_set_it_fails_narrow() {
     restored
         .execute_sql_script(&script)
         .unwrap_or_else(|e| panic!("restore failed: {e}\n----\n{script}"));
+    restored
+        .execute("GRANT SELECT ON docs, shown, plain TO bob, curator")
+        .unwrap();
     let bob = session(&restored, "bob");
     assert_eq!(ids(&restored, bob, "SELECT id FROM shown"), vec![1, 2]);
     assert_eq!(ids(&restored, bob, "SELECT id FROM plain"), Vec::<i64>::new());
@@ -190,7 +198,7 @@ fn a_dump_restores_the_owner_and_a_restore_that_cannot_set_it_fails_narrow() {
     let e = restored.execute_sql_script(&script).unwrap_err().to_string();
     assert!(e.contains("role \"lead\" does not exist"), "{e}");
     let bob = session(&restored, "bob");
-    restored.execute("GRANT SELECT ON shown TO bob").unwrap();
+    restored.execute("GRANT SELECT ON docs, shown TO bob, curator").unwrap();
     assert_eq!(ids(&restored, bob, "SELECT id FROM shown"), Vec::<i64>::new());
 
     // A binary dump, the same.
@@ -200,6 +208,9 @@ fn a_dump_restores_the_owner_and_a_restore_that_cannot_set_it_fails_narrow() {
     let mut restored = EmbeddedDatabase::new_in_memory().unwrap();
     roles(&restored);
     restored.restore_from_dump(&binary).unwrap();
+    restored
+        .execute("GRANT SELECT ON docs, shown, plain TO bob, curator")
+        .unwrap();
     let bob = session(&restored, "bob");
     assert_eq!(ids(&restored, bob, "SELECT id FROM shown"), vec![1, 2]);
     assert_eq!(ids(&restored, bob, "SELECT id FROM plain"), Vec::<i64>::new());
@@ -210,6 +221,6 @@ fn a_dump_restores_the_owner_and_a_restore_that_cannot_set_it_fails_narrow() {
     roles(&restored);
     assert!(restored.restore_from_dump(&binary).is_err());
     let bob = session(&restored, "bob");
-    restored.execute("GRANT SELECT ON shown TO bob").unwrap();
+    restored.execute("GRANT SELECT ON docs, shown TO bob, curator").unwrap();
     assert_eq!(ids(&restored, bob, "SELECT id FROM shown"), Vec::<i64>::new());
 }

@@ -250,18 +250,18 @@ fn result_cache_is_isolated_by_role_branch_and_row_security() {
     let db = setup_db();
     db.execute("CREATE TABLE branch_only (id INT PRIMARY KEY)").unwrap();
     db.execute("GRANT SELECT ON branch_only TO reader_a").unwrap();
+    db.execute("GRANT CREATE ON SCHEMA public TO reader_a").unwrap();
 
     db.create_branch("dev_branch").unwrap();
     let reader_a_sess = db
         .create_session("reader_a", heliosdb_nano::session::IsolationLevel::ReadCommitted)
         .unwrap();
-    db.with_request_branch_scope("dev_branch", || {
-        // GRANT is not supported on a branch; create dev_extra owned by reader_a
-        // so branch isolation is checked without calling GRANT on dev_branch.
-        db.execute_for_session(reader_a_sess, "CREATE TABLE dev_extra (id INT PRIMARY KEY)")?;
-        Ok(())
-    })
-    .unwrap();
+    db.execute_for_session(reader_a_sess, "USE BRANCH dev_branch")
+        .unwrap();
+    // GRANT is not supported on a branch; create dev_extra owned by reader_a
+    // so branch isolation is checked without calling GRANT on dev_branch.
+    db.execute_for_session(reader_a_sess, "CREATE TABLE dev_extra (id INT PRIMARY KEY)")
+        .unwrap();
 
     let sa = Arc::new(McpSession::new(Some("reader_a")));
     let sb = Arc::new(McpSession::new(Some("reader_b")));

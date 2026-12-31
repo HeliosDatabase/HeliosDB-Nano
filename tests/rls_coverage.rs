@@ -70,6 +70,8 @@ fn db() -> (EmbeddedDatabase, SessionId, SessionId) {
         .unwrap();
     db.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON docs, tags TO alice, bob")
         .unwrap();
+    db.execute("GRANT CREATE ON SCHEMA public TO alice, bob")
+        .unwrap();
     db.execute("INSERT INTO tags VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')")
         .unwrap();
     db.execute("ALTER TABLE docs ENABLE ROW LEVEL SECURITY").unwrap();

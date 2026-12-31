@@ -194,14 +194,18 @@ fn what_is_still_refused() {
             );
             let _ = run(&db, family, "ROLLBACK");
         }
-        // A savepoint in the transaction.
+        // Transactional DDL under a savepoint: ADD CONSTRAINT UNIQUE succeeds and rolls back
+        // with the savepoint (leaving only the committed row after ROLLBACK).
         let db = seeded();
         ok(&db, family, "BEGIN");
         ok(&db, family, "SAVEPOINT before_rows");
         ok(&db, family, "INSERT INTO s VALUES (2, 2)");
-        let message = refused(&db, family, "ALTER TABLE s ADD CONSTRAINT s_v_key UNIQUE (v)");
-        assert!(message.contains(STAGED_ROWS_REFUSAL), "{family:?}: {message}");
-        let _ = run(&db, family, "ROLLBACK");
+        ok(&db, family, "ALTER TABLE s ADD CONSTRAINT s_v_key UNIQUE (v)");
+        let dup = refused(&db, family, "INSERT INTO s VALUES (3, 2)");
+        assert!(is_duplicate(&dup), "{family:?}: {dup}");
+        ok(&db, family, "ROLLBACK TO SAVEPOINT before_rows");
+        ok(&db, family, "ROLLBACK");
+        assert_eq!(text_rows(&db, "SELECT id, v FROM s ORDER BY id"), vec![vec!["1", "1"]]);
     }
 }
 
