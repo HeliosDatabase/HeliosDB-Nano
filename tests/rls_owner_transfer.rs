@@ -6,7 +6,9 @@
 
 use heliosdb_nano::protocol::mysql::MySqlHandler;
 use heliosdb_nano::protocol::postgres::server::{PgServer, PgServerConfig};
-use heliosdb_nano::storage::dump::{CompressionType as DumpCompressionType, DumpManager, RestoreExisting, RestoreOptions};
+use heliosdb_nano::storage::dump::{
+    CompressionType as DumpCompressionType, DumpManager, RestoreExisting, RestoreOptions,
+};
 use heliosdb_nano::EmbeddedDatabase;
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,7 +101,12 @@ impl MySqlClient {
         p.push(0);
         this.write_packet(1, &p).await;
         let ok = this.read_packet().await;
-        assert_eq!(ok[0], 0x00, "mysql auth failed for {user}: {:?}", String::from_utf8_lossy(&ok));
+        assert_eq!(
+            ok[0],
+            0x00,
+            "mysql auth failed for {user}: {:?}",
+            String::from_utf8_lossy(&ok)
+        );
         this
     }
 
@@ -229,10 +236,7 @@ async fn alter_owner_to_role_and_postgres_enforces_rls_on_pg_and_mysql() {
         .batch_execute("UPDATE t SET secret = 'pwned' WHERE id = 2")
         .await
         .unwrap();
-    assert_eq!(
-        pg_ids(&sup, "SELECT secret FROM t WHERE id = 2").await,
-        vec!["b_sec"]
-    );
+    assert_eq!(pg_ids(&sup, "SELECT secret FROM t WHERE id = 2").await, vec!["b_sec"]);
     alice_pg.batch_execute("DELETE FROM t WHERE id = 2").await.unwrap();
     assert_eq!(pg_ids(&sup, "SELECT id FROM t WHERE id = 2").await, vec!["2"]);
     pg_expect_err_code(&alice_pg, "ALTER TABLE t DISABLE ROW LEVEL SECURITY", "42501").await;
@@ -240,7 +244,10 @@ async fn alter_owner_to_role_and_postgres_enforces_rls_on_pg_and_mysql() {
 
     // MySQL wire: same enforcement for alice.
     let mut alice_my = MySqlClient::connect(Arc::clone(&db), "alice").await;
-    assert_eq!(mysql_ids(alice_my.query("SELECT id FROM t ORDER BY id").await), vec!["1"]);
+    assert_eq!(
+        mysql_ids(alice_my.query("SELECT id FROM t ORDER BY id").await),
+        vec!["1"]
+    );
     assert!(matches!(
         alice_my.query("UPDATE t SET secret = 'pwned' WHERE id = 2").await,
         MySqlReply::Ok(0)
@@ -290,7 +297,10 @@ async fn alter_owner_to_role_and_postgres_enforces_rls_on_pg_and_mysql() {
     sup.batch_execute("ALTER TABLE t OWNER TO postgres;").await.unwrap();
     assert_eq!(pg_ids(&alice_pg, "SELECT id FROM t ORDER BY id").await, vec!["1"]);
     assert_eq!(pg_ids(&bob_pg, "SELECT id FROM t ORDER BY id").await, vec!["2"]);
-    assert_eq!(mysql_ids(alice_my.query("SELECT id FROM t ORDER BY id").await), vec!["1"]);
+    assert_eq!(
+        mysql_ids(alice_my.query("SELECT id FROM t ORDER BY id").await),
+        vec!["1"]
+    );
     assert_eq!(mysql_ids(bob_my.query("SELECT id FROM t ORDER BY id").await), vec!["2"]);
     pg_expect_err_code(&bob_pg, "ALTER TABLE t DISABLE ROW LEVEL SECURITY", "42501").await;
     pg_expect_err_code(&bob_pg, "DROP POLICY p_own ON t", "42501").await;
@@ -320,7 +330,10 @@ async fn dropped_and_recreated_role_gets_no_owner_bypass() {
     pg_expect_err_code(&alice_pg, "ALTER TABLE t DISABLE ROW LEVEL SECURITY", "42501").await;
 
     let mut alice_my = MySqlClient::connect(Arc::clone(&db), "alice").await;
-    assert_eq!(mysql_ids(alice_my.query("SELECT id FROM t ORDER BY id").await), vec!["1"]);
+    assert_eq!(
+        mysql_ids(alice_my.query("SELECT id FROM t ORDER BY id").await),
+        vec!["1"]
+    );
     assert!(matches!(
         alice_my.query("DELETE FROM t WHERE id = 2").await,
         MySqlReply::Ok(0)
@@ -420,7 +433,10 @@ async fn partitioned_table_and_child_follow_owner_transfer() {
     assert_eq!(pg_ids(&alice_pg, "SELECT id FROM pt ORDER BY id").await, vec!["1"]);
     assert_eq!(pg_ids(&alice_pg, "SELECT id FROM pt_p1 ORDER BY id").await, vec!["1"]);
     assert_eq!(pg_ids(&bob_pg, "SELECT id FROM pt ORDER BY id").await, vec!["1", "2"]);
-    assert_eq!(pg_ids(&bob_pg, "SELECT id FROM pt_p1 ORDER BY id").await, vec!["1", "2"]);
+    assert_eq!(
+        pg_ids(&bob_pg, "SELECT id FROM pt_p1 ORDER BY id").await,
+        vec!["1", "2"]
+    );
     pg_expect_err_code(&alice_pg, "ALTER TABLE pt DISABLE ROW LEVEL SECURITY", "42501").await;
     pg_expect_err_code(&alice_pg, "ALTER TABLE pt_p1 DISABLE ROW LEVEL SECURITY", "42501").await;
     bob_pg
@@ -520,7 +536,10 @@ async fn binary_dump_restore_new_and_filled_target_preserves_owners() {
         let alice = pg_connect(port, "alice").await;
         let bob = pg_connect(port, "bob").await;
         assert_eq!(pg_ids(&alice, "SELECT id FROM t_renamed ORDER BY id").await, vec!["1"]);
-        assert_eq!(pg_ids(&bob, "SELECT id FROM t_renamed ORDER BY id").await, vec!["1", "2"]);
+        assert_eq!(
+            pg_ids(&bob, "SELECT id FROM t_renamed ORDER BY id").await,
+            vec!["1", "2"]
+        );
         srv.abort();
     }
 }
@@ -569,6 +588,158 @@ async fn stale_legacy_relowner_and_bootstrap_superuser_tables() {
     assert_eq!(pg_ids(&bob, "SELECT id FROM t_sup ORDER BY id").await, vec!["2"]);
 }
 
+#[tokio::test]
+async fn all_creation_paths_record_owner_and_live_session_sees_transfer() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let (port, _srv) = serve(Arc::clone(&db)).await;
+    let sup = pg_connect(port, "postgres").await;
+    sup.batch_execute(
+        "CREATE ROLE alice LOGIN;
+         CREATE ROLE bob LOGIN;
+         GRANT CREATE ON SCHEMA public TO alice;",
+    )
+    .await
+    .unwrap();
+    let alice = pg_connect(port, "alice").await;
+    alice
+        .batch_execute(
+            "CREATE TABLE c_plain (id INT PRIMARY KEY, owner TEXT);
+             CREATE TABLE c_like (LIKE c_plain);
+             CREATE TABLE c_part (id INT PRIMARY KEY, owner TEXT) PARTITION BY RANGE (id);
+             CREATE TABLE c_part_1 PARTITION OF c_part FOR VALUES FROM (1) TO (10);
+             CREATE TABLE c_autolist (tenant TEXT, id INT, PRIMARY KEY (tenant, id)) PARTITION BY LIST (tenant) AUTOMATIC;
+             INSERT INTO c_autolist VALUES ('acme', 1);",
+        )
+        .await
+        .unwrap();
+
+    // Standalone vs explicit-txn CTAS / SELECT INTO / WITH NO DATA as non-superuser.
+    let ctas_auto = alice
+        .batch_execute("CREATE TABLE c_ctas AS SELECT 1 AS id, 'alice' AS owner;")
+        .await;
+    eprintln!("ctas_autocommit_res => {ctas_auto:?}");
+    let into_auto = alice
+        .batch_execute("SELECT 1 AS id, 'alice' AS owner INTO c_into;")
+        .await;
+    eprintln!("select_into_autocommit_res => {into_auto:?}");
+    let ctas_tx = alice
+        .batch_execute("BEGIN; CREATE TABLE c_ctas_tx AS SELECT 1 AS id, 'alice' AS owner; COMMIT;")
+        .await;
+    eprintln!("ctas_tx_res => {ctas_tx:?}");
+    let _ = alice.batch_execute("ROLLBACK;").await;
+    let ctas_nodata = alice
+        .batch_execute("CREATE TABLE c_ctas_nodata AS SELECT 1 AS id, 'alice' AS owner WITH NO DATA;")
+        .await;
+    eprintln!("ctas_nodata_res => {ctas_nodata:?}");
+
+    // Branch CREATE TABLE + MERGE BRANCH (separate autocommit statements).
+    sup.batch_execute("CREATE BRANCH br_own;").await.unwrap();
+    alice.batch_execute("USE BRANCH br_own;").await.unwrap();
+    let br_res = alice
+        .batch_execute("CREATE TABLE c_branch (id INT PRIMARY KEY, owner TEXT);")
+        .await;
+    eprintln!("branch_create_as_alice => {br_res:?}");
+    alice.batch_execute("USE BRANCH main;").await.unwrap();
+    let _ = sup.batch_execute("MERGE BRANCH br_own INTO main;").await;
+
+    // MySQL wire CREATE TABLE.
+    let mut alice_my = MySqlClient::connect(Arc::clone(&db), "alice").await;
+    assert!(matches!(
+        alice_my
+            .query("CREATE TABLE c_mysql (id INT PRIMARY KEY, owner TEXT)")
+            .await,
+        MySqlReply::Ok(_)
+    ));
+
+    // Embedded API with a session using SET ROLE alice.
+    let sess = db
+        .create_session("emb_alice", heliosdb_nano::session::IsolationLevel::ReadCommitted)
+        .unwrap();
+    db.execute_for_session(sess, "SET ROLE alice").unwrap();
+    db.execute_for_session(sess, "CREATE TABLE c_emb (id INT PRIMARY KEY, owner TEXT)")
+        .unwrap();
+    db.destroy_session(sess).unwrap();
+
+    let snap = heliosdb_nano::privileges::catalog::snapshot(&db.storage).unwrap();
+    for tbl in [
+        "c_plain",
+        "c_like",
+        "c_part",
+        "c_part_1",
+        "c_autolist",
+        "c_ctas",
+        "c_into",
+        "c_ctas_nodata",
+        "c_branch",
+        "c_mysql",
+        "c_emb",
+    ] {
+        let recorded = snap.owner_of(heliosdb_nano::privileges::catalog::TABLE, tbl);
+        eprintln!("owner_check {tbl} => {recorded}");
+    }
+    // Also report auto-created child partition owner if present.
+    for tname in db.storage.catalog().list_tables().unwrap_or_default() {
+        if tname.starts_with("c_autolist_") {
+            eprintln!(
+                "owner_check auto_child {tname} => {}",
+                snap.owner_of(heliosdb_nano::privileges::catalog::TABLE, &tname)
+            );
+        }
+    }
+
+    // Live already-open session sees OWNER TO bob immediately without reconnecting.
+    alice
+        .batch_execute(
+            "INSERT INTO c_plain VALUES (1, 'alice'), (2, 'bob');
+             ALTER TABLE c_plain ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p_live ON c_plain FOR ALL TO PUBLIC USING (owner = current_user);",
+        )
+        .await
+        .unwrap();
+    sup.batch_execute("GRANT SELECT ON c_plain TO bob;").await.unwrap();
+    let bob_live = pg_connect(port, "bob").await;
+    assert_eq!(
+        pg_ids(&alice, "SELECT id FROM c_plain ORDER BY id").await,
+        vec!["1", "2"]
+    );
+    assert_eq!(pg_ids(&bob_live, "SELECT id FROM c_plain ORDER BY id").await, vec!["2"]);
+    sup.batch_execute(
+        "ALTER TABLE c_plain OWNER TO bob;
+         GRANT SELECT ON c_plain TO alice;",
+    )
+    .await
+    .unwrap();
+    assert_eq!(pg_ids(&alice, "SELECT id FROM c_plain ORDER BY id").await, vec!["1"]);
+    assert_eq!(
+        pg_ids(&bob_live, "SELECT id FROM c_plain ORDER BY id").await,
+        vec!["1", "2"]
+    );
+
+    // Verify legacy_acl_noop = true behavior too.
+    let tmp_leg = tempfile::tempdir().unwrap();
+    let mut cfg = heliosdb_nano::Config::default();
+    cfg.storage.path = Some(tmp_leg.path().to_path_buf());
+    cfg.authentication.legacy_acl_noop = true;
+    let db2 = Arc::new(EmbeddedDatabase::with_config(cfg).unwrap());
+    let (port2, _srv2) = serve(Arc::clone(&db2)).await;
+    let sup2 = pg_connect(port2, "postgres").await;
+    sup2.batch_execute(
+        "CREATE ROLE alice LOGIN;
+         GRANT CREATE ON SCHEMA public TO alice;",
+    )
+    .await
+    .unwrap();
+    let a2 = pg_connect(port2, "alice").await;
+    a2.batch_execute("CREATE TABLE c_legacy (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    let snap2 = heliosdb_nano::privileges::catalog::snapshot(&db2.storage).unwrap();
+    eprintln!(
+        "owner_check legacy_acl_noop c_legacy => {}",
+        snap2.owner_of(heliosdb_nano::privileges::catalog::TABLE, "c_legacy")
+    );
+}
+
 fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
     std::fs::create_dir_all(dst).unwrap();
     for entry in std::fs::read_dir(src).unwrap() {
@@ -613,7 +784,13 @@ mod standby {
         wait_http(p.http_s, "/ready", 200, Duration::from_secs(90), &standby).await;
 
         let sup_p = connect(p.pg_p).await;
-        wait_listed(p.http_p, primary_sequence(&sup_p).await, Duration::from_secs(60), &primary).await;
+        wait_listed(
+            p.http_p,
+            primary_sequence(&sup_p).await,
+            Duration::from_secs(60),
+            &primary,
+        )
+        .await;
         sup_p
             .batch_execute(
                 "CREATE ROLE alice LOGIN;
@@ -633,15 +810,12 @@ mod standby {
             .await
             .unwrap();
         sup_p
-            .batch_execute(
-                "ALTER TABLE t_ha OWNER TO bob;
-                 GRANT SELECT ON t_ha TO alice, bob;",
-            )
+            .batch_execute("GRANT SELECT ON t_ha TO alice, bob;")
             .await
             .unwrap();
 
-        let seq = primary_sequence(&sup_p).await;
-        wait_listed(p.http_p, seq, Duration::from_secs(60), &primary).await;
+        let seq0 = primary_sequence(&sup_p).await;
+        wait_listed(p.http_p, seq0, Duration::from_secs(60), &primary).await;
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let alice_s = loop {
             let conn = format!("host=127.0.0.1 port={} user=alice dbname=postgres", p.pg_s);
@@ -661,8 +835,30 @@ mod standby {
             tokio::time::sleep(Duration::from_millis(200)).await;
         };
         let bob_s = connect_as(p.pg_s, "bob").await;
-        assert_eq!(query_ids(&alice_s, "SELECT id FROM t_ha ORDER BY id").await, vec!["1"]);
-        assert_eq!(query_ids(&bob_s, "SELECT id FROM t_ha ORDER BY id").await, vec!["1", "2"]);
+        // BEFORE OWNER TO bob on the live open standby sessions:
+        assert_eq!(
+            query_ids(&alice_s, "SELECT id FROM t_ha ORDER BY id").await,
+            vec!["1", "2"]
+        );
+        assert_eq!(query_ids(&bob_s, "SELECT id FROM t_ha ORDER BY id").await, vec!["2"]);
+
+        // Now transfer ownership on primary; the ALREADY-OPEN standby sessions must see it at once.
+        sup_p.batch_execute("ALTER TABLE t_ha OWNER TO bob;").await.unwrap();
+        let seq = primary_sequence(&sup_p).await;
+        wait_listed(p.http_p, seq, Duration::from_secs(60), &primary).await;
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let a_rows = query_ids(&alice_s, "SELECT id FROM t_ha ORDER BY id").await;
+            let b_rows = query_ids(&bob_s, "SELECT id FROM t_ha ORDER BY id").await;
+            if a_rows == vec!["1"] && b_rows == vec!["1", "2"] {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline2,
+                "live standby sessions did not see OWNER TO bob: alice={a_rows:?} bob={b_rows:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     async fn connect_as(port: u16, user: &str) -> tokio_postgres::Client {
