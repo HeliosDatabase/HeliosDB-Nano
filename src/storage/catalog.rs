@@ -8011,7 +8011,7 @@ impl<'a> Catalog<'a> {
         format!("meta:sequence:{}", name).into_bytes()
     }
 
-    fn sequence_state_key(name: &str) -> Vec<u8> {
+    pub(crate) fn sequence_state_key(name: &str) -> Vec<u8> {
         format!("meta:seqstate:{}", name).into_bytes()
     }
 
