@@ -227,7 +227,7 @@ fn assert_ok(frames: &[Frame], ctx: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discard_forms_drop_temp_tables_indexes_sequences_and_plans_on_simple_and_extended() {
-    let db = Arc::new(EmbeddedDatabase::in_memory().unwrap());
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
     let (addr, server) = serve(db).await;
 
     for (stmt, expected_tag, clears_prepared) in [
@@ -376,7 +376,7 @@ async fn discard_forms_drop_temp_tables_indexes_sequences_and_plans_on_simple_an
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discard_unshadows_permanent_table_and_preserves_its_sequence() {
-    let db = Arc::new(EmbeddedDatabase::in_memory().unwrap());
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
     let (addr, server) = serve(db).await;
 
     let mut setup = Raw::connect(addr).await;
@@ -445,7 +445,7 @@ async fn discard_unshadows_permanent_table_and_preserves_its_sequence() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discard_all_refused_in_transaction_and_aborted_transaction_behavior() {
-    let db = Arc::new(EmbeddedDatabase::in_memory().unwrap());
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
     let (addr, server) = serve(db).await;
 
     for use_extended in [false, true] {
