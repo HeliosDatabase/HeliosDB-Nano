@@ -1092,15 +1092,19 @@ fn a_semicolon_inside_a_string_is_part_of_one_assignment() {
 
 #[test]
 fn a_function_body_that_does_not_parse_never_stores_a_half_changed_row() {
-    // Was: the trigger was accepted and did nothing. Now CREATE TRIGGER refuses a function
-    // whose body does not parse (or, failing that, the INSERT fails): never a silent row.
+    // Was: the trigger was accepted and did nothing. Now CREATE FUNCTION refuses a function
+    // whose body does not parse (or CREATE TRIGGER / INSERT fails): never a silent row.
     let db = mem_db();
     create_tables(&db);
-    create_fn(
-        &db,
-        "body_fn",
-        "BEGIN NEW.tag = 'half'; NEW.id = (SELECT; RETURN NEW; END",
+    let fn_res = db.execute(
+        "CREATE FUNCTION body_fn() RETURNS TRIGGER AS $$ BEGIN NEW.tag = 'half'; NEW.id = (SELECT; RETURN NEW; END $$ LANGUAGE plpgsql",
     );
+    if fn_res.is_err() {
+        db.execute("INSERT INTO trg_t (id, tag) VALUES (1, 'original')")
+            .expect("insert without trigger");
+        assert_eq!(first_text(&db, "SELECT tag FROM trg_t WHERE id = 1"), "original");
+        return;
+    }
     let created = create_trigger_text(&db, "trg", BEFORE_INSERT_ROW, "body_fn");
     let inserted = db.execute("INSERT INTO trg_t (id, tag) VALUES (1, 'original')");
     assert!(created.is_err() || inserted.is_err(), "one of the two statements fails");

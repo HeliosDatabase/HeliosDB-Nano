@@ -57,11 +57,29 @@ One row per column of every table, including internal tables
 
 Columns: `table_catalog`, `schema_name`, `table_name`, `column_name`, `ordinal_position`, `column_default`, `is_nullable`, `data_type`, `udt_name`, `is_generated`, `generation_expression`, `is_identity`, `identity_generation`, `identity_start`, `identity_increment`, `identity_maximum`, `identity_minimum`, `identity_cycle`
 
+## `hdb_community_partitions`
+
+Partition membership counts and settle status for COMMUNITY-partitioned tables
+
+Columns: `table_name`, `partition_name`, `community_partition`, `entities`, `row_count`, `settled`
+
+## `hdb_community_rebalance`
+
+Active progress and latest run metrics for COMMUNITY-partitioned tables
+
+Columns: `table_name`, `edges_table`, `partitions`, `phase`, `edges_read`, `rows_moved`, `algorithm`, `nodes`, `edges`, `communities`, `modularity`, `cut_before`, `cut_after`, `rebalanced_at`, `unsettled_partitions`
+
 ## `hdb_constraints`
 
 One row per constraint
 
 Columns: `database_name`, `schema_name`, `constraint_name`, `table_name`, `constraint_type`
+
+## `hdb_curve_partitions`
+
+Space-filling curve partitions, row counts, settle status, and column zones
+
+Columns: `parent_table`, `partition_name`, `cluster_id`, `curve`, `live_rows`, `settled`, `auto_split_rows`, `zones`
 
 ## `hdb_databases`
 
@@ -116,6 +134,12 @@ Columns: `lock_kind`, `class_id`, `object_id`, `sub_id`, `session_id`, `session_
 One row per materialized view, with staleness and last refresh
 
 Columns: `schema_name`, `view_name`, `owner`, `is_populated`, `definition`, `status`, `last_refreshed_at`, `pending_changes`, `staleness_seconds`, `last_refresh_duration_ms`, `next_refresh_at`, `last_error`, `last_refresh_mode`
+
+## `hdb_partition_tiers`
+
+Lifecycle tier, vector precision, and live HNSW RAM usage per partition
+
+Columns: `parent_table`, `partition_name`, `tier`, `precision`, `vector_index_count`, `vector_ram_bytes`, `policy`, `updated_at_unix_secs`
 
 ## `hdb_policies`
 
@@ -272,6 +296,12 @@ Columns: `oid`, `type_name`, `type_kind`, `category`, `length_bytes`, `element_o
 One row per vector index, with its target table, state, HNSW parameters, quantization, and persistence
 
 Columns: `table_name`, `column_name`, `index_name`, `vector_count`, `dimensions`, `state`, `m`, `ef_construction`, `ef_search`, `quantization`, `is_persistent`, `memory_bytes`
+
+## `hdb_vector_partitions`
+
+Learned Voronoi cluster centroids and routing metadata for VECTOR-partitioned tables
+
+Columns: `parent_table`, `partition_name`, `cluster_id`, `metric`, `dimension`, `row_count`, `nprobe_default`, `auto_split_rows`, `centroid_initialized`, `settled`
 
 ## `hdb_views`
 

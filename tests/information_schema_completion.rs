@@ -201,8 +201,8 @@ fn views_view_defers_and_returns_real_view_definitions() {
 fn whitelist_views_return_empty_without_error() {
     // These are SQL-standard view names that Nano legitimately doesn't populate
     // but ORM probes still hit. They must be recognised (return empty), not error.
-    let (cat, _db) = catalog_with_db();
-    for view in &["triggers", "parameters", "domains", "character_sets", "collations"] {
+    let (cat, db) = catalog_with_db();
+    for view in &["parameters", "domains", "character_sets", "collations"] {
         let q = format!("SELECT * FROM information_schema.{view}");
         let result = cat.handle_query(&q);
         assert!(result.is_ok(), "{view}: should not error, got {result:?}");
@@ -249,6 +249,20 @@ fn whitelist_views_return_empty_without_error() {
     assert!(
         seq.unwrap().is_none(),
         "sequences: must DEFER to the SystemViewRegistry (live rows), not an empty stub"
+    );
+
+    // `triggers` also moved to the planner-backed SystemViewRegistry: the wire
+    // catalog defers it so live trigger metadata is served instead of a stub.
+    let trg = cat.handle_query("SELECT * FROM information_schema.triggers");
+    assert!(trg.is_ok(), "triggers: should not error, got {trg:?}");
+    assert!(
+        trg.unwrap().is_none(),
+        "triggers: must DEFER to the SystemViewRegistry (live rows), not an empty stub"
+    );
+    assert!(
+        db.query_with_columns("SELECT * FROM information_schema.triggers")
+            .is_ok(),
+        "information_schema.triggers must execute cleanly through SystemViewRegistry"
     );
 }
 

@@ -7,17 +7,15 @@ Starting REPL with in-memory database...
 ╚═══════════════════════════════════════════════════════════════╝
 
 Key Features:
-  • PostgreSQL wire protocol compatible
+  • PostgreSQL & MySQL wire protocol compatible
+  • Pipe SQL (`|>`, FROM-first) with column+type autocomplete
   • Multi-tenancy with Row-Level Security (RLS)
-  • Change Data Capture (CDC) for migrations
-  • Database branching & time-travel queries
-  • Vector search with Product Quantization
-  • Encryption at rest (AES-256-GCM)
+  • Copy-on-write branching & time-travel queries
+  • Vector HNSW search & Encryption at rest (AES-256-GCM)
 
-Mode: REPL (single-user, direct access)
-      For multi-user access, use: heliosdb-nano start --help
+Mode: REPL (in-process) — tip: type \pipe on for FROM-first Pipe SQL
 
-Commands: \h help | \d list tables | \dS system views | \q quit
+Commands: \h help | \d tables | \pipe pipe SQL | \import import | \q quit
 
 Query OK
 (TIMING)

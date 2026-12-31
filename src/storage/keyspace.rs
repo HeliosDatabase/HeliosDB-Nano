@@ -86,6 +86,9 @@ pub enum KeyClass {
     /// `meta:ddl_pending:{id}` — pending multi-group derived-structure build intent
     /// reclaimed at open on crash.
     MetaDdlPending,
+    /// `pending_sst:{id}` — durable in-flight external SST bulk COPY intent
+    /// reclaimed at open on crash; never written while physical replication is active.
+    PendingSst,
     /// `meta:index:{index}` — persisted index definition.
     MetaIndex,
     /// `meta:schema:{schema}` — declared schema marker.
@@ -339,6 +342,8 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"cath:", KeyClass::CatalogHistory),
     // storage/ddl_pending.rs `DDL_PENDING_PREFIX`
     (b"meta:ddl_pending:", KeyClass::MetaDdlPending),
+    // storage/sst_bulk_copy.rs `PENDING_SST_PREFIX`
+    (b"pending_sst:", KeyClass::PendingSst),
     // storage/catalog.rs:3899 `index_metadata_key`
     (b"meta:index:", KeyClass::MetaIndex),
     // storage/catalog.rs:3914 `schema_metadata_key`
@@ -823,6 +828,7 @@ mod tests {
         ),
         (b"meta:catalog_history_since", KeyClass::CatalogHistory, None),
         (b"meta:ddl_pending:vec:1", KeyClass::MetaDdlPending, None),
+        (b"pending_sst:test-uuid", KeyClass::PendingSst, None),
         (b"git:config", KeyClass::Git, None),
         (b"git:link:feature", KeyClass::Git, None),
         (b"git:commit:abc123", KeyClass::Git, None),

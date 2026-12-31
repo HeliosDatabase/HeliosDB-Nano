@@ -2602,7 +2602,10 @@ impl Touched {
             | KeyClass::BranchKey
             | KeyClass::MetaHistoryPurge
             | KeyClass::CatalogHistory
-            | KeyClass::MetaDdlPending => {}
+            | KeyClass::MetaDdlPending
+            // `sst_candidate` is disabled when physical replication is enabled, and
+            // `ensure_no_pending_sst_ingests` refuses standby opens if any intent exists.
+            | KeyClass::PendingSst => {}
             KeyClass::VgcWatermark => self.vgc_watermark = true,
             // Spec P5.1: the dataset's epoch; no derived state, only the
             // engine's cache of it (what this standby reports and announces).
