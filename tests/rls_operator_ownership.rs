@@ -2,7 +2,7 @@
 //! while keeping the privilege catalog authoritative for catalog roles).
 //!
 //! Covers Rules (1)-(5):
-//! - Operator logins (`heliosdb`, custom trust-mode names) are NEVER superusers.
+//! - Operator logins (`heliosdb`, custom trust-mode names) are not treated as superusers by row-level security (other privilege checks are unchanged from v5.6.0).
 //! - Privilege catalog decides when it holds an `OWNER` record.
 //! - `meta:relowner:{id}` is written ONLY for operator creators and counts ONLY
 //!   when no privilege-catalog owner exists, the session is an operator login
@@ -95,7 +95,7 @@ async fn operator_creator_owns_own_table_and_stranger_is_never_superuser() {
 
     // Creator (`heliosdb`) is exempt until FORCE.
     assert_eq!(pg_ids(&ops, "SELECT id::text FROM docs ORDER BY id").await, ["1", "2"]);
-    // Another made-up operator login (`stranger`) is NOT a superuser and NOT exempt!
+    // Another made-up operator login (`stranger`) is not treated as a superuser or owner by row-level security.
     pg_expect_err_code(&stranger, "ALTER TABLE docs DISABLE ROW LEVEL SECURITY", "42501").await;
     pg_expect_err_code(&stranger, "ALTER TABLE docs FORCE ROW LEVEL SECURITY", "42501").await;
     assert_eq!(
