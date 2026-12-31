@@ -97,21 +97,14 @@ fn only_a_superuser_changes_the_owner_and_the_role_must_exist() {
         .execute_for_session(curator, "ALTER VIEW shown OWNER TO curator")
         .unwrap_err()
         .to_string();
-    assert!(
-        e.contains("must be superuser to change the owner of view \"shown\"")
-            || e.contains("must be owner of view shown"),
-        "{e}"
-    );
+    assert!(e.contains("must be owner of view shown"), "{e}");
     let e = db.execute("ALTER VIEW shown OWNER TO nobody").unwrap_err().to_string();
     assert!(e.contains("role \"nobody\" does not exist"), "{e}");
     let e = db
         .execute("ALTER VIEW missing OWNER TO curator")
         .unwrap_err()
         .to_string();
-    assert!(
-        e.contains("relation \"missing\" does not exist") || e.contains("Table 'missing' does not exist"),
-        "{e}"
-    );
+    assert!(e.contains("Table 'missing' does not exist"), "{e}");
     db.execute("ALTER TABLE docs OWNER TO curator").unwrap();
     db.execute("ALTER TABLE docs OWNER TO postgres").unwrap();
     // Nothing changed.
@@ -208,9 +201,6 @@ fn a_dump_restores_the_owner_and_a_restore_that_cannot_set_it_fails_narrow() {
     let mut restored = EmbeddedDatabase::new_in_memory().unwrap();
     roles(&restored);
     restored.restore_from_dump(&binary).unwrap();
-    restored
-        .execute("GRANT SELECT ON docs, shown, plain TO bob, curator")
-        .unwrap();
     let bob = session(&restored, "bob");
     assert_eq!(ids(&restored, bob, "SELECT id FROM shown"), vec![1, 2]);
     assert_eq!(ids(&restored, bob, "SELECT id FROM plain"), Vec::<i64>::new());

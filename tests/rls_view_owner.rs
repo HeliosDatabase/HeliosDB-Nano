@@ -466,9 +466,6 @@ fn a_dump_carries_the_option() {
         restored.execute(&format!("CREATE ROLE {role} LOGIN")).unwrap();
     }
     restored.restore_from_dump(&binary_path).unwrap();
-    restored
-        .execute("GRANT SELECT ON docs, every_doc, eng_docs, my_docs TO alice, bob, curator, auditor")
-        .unwrap();
     let alice = session(&restored, "alice");
     assert_eq!(ids(&restored, alice, "SELECT id FROM every_doc"), vec![1, 2, 3, 4, 5]);
     assert_eq!(ids(&restored, alice, "SELECT id FROM eng_docs"), vec![1, 3, 5]);
