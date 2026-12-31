@@ -59400,7 +59400,7 @@ mod sst_copy_atomicity_tests {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("hdb_bulk_") {
+                if name.starts_with(crate::storage::sst_bulk_copy::STAGED_BULK_SST_PREFIX) {
                     files.push(name);
                 }
             }
@@ -59741,5 +59741,70 @@ mod sst_copy_atomicity_tests {
             EmbeddedDatabase::with_config(cfg(dir.path(), true)).is_err(),
             "offline open/dump must refuse missing staged .sst"
         );
+    }
+
+    #[test]
+    fn legacy_v560_bulk_sst_is_preserved_across_starts_dump_and_backup_while_v561_orphan_is_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup_root = tempfile::tempdir().unwrap();
+        let db = seed_db(dir.path(), true);
+        drop(db);
+
+        // Build a real 16,384-row SST for table `t`, then rename it to the legacy v5.3.1-v5.6.0 prefix.
+        let prepared: Vec<(u64, crate::Tuple)> = (101_u64..=16_484_u64)
+            .map(|rid| (rid, crate::Tuple::new(vec![Value::Int4(rid as i32), Value::String(format!("row_{rid}"))])))
+            .collect();
+        let (mut legacy_tmp, _, _, _) =
+            crate::storage::sst_bulk_copy::build_sorted_table_sst(dir.path(), "t", &prepared).unwrap();
+        legacy_tmp.disarm();
+        let legacy_path = dir.path().join("hdb_bulk_90a57998-0000-0000-0000-000000005600.sst");
+        std::fs::rename(&legacy_tmp.path, &legacy_path).unwrap();
+        let legacy_bytes = std::fs::read(&legacy_path).unwrap();
+
+        // Also plant an unreferenced v5.6.1+ leftover file that MUST be swept.
+        let v561_orphan = dir.path().join("hdb_copy_sst_00000000-0000-0000-0000-000000005610.sst");
+        std::fs::write(&v561_orphan, b"unreferenced-v561-leftover").unwrap();
+
+        // Inspect helper identifies table and exact row count without mutating the file.
+        let (tbl, rows) = crate::storage::sst_bulk_copy::inspect_legacy_bulk_sst(&legacy_path).unwrap();
+        assert_eq!(tbl, "t");
+        assert_eq!(rows, 16_384);
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes);
+
+        // 1st start: legacy file preserved & NOT auto-ingested; v5.6.1 orphan swept.
+        let mut c1 = cfg(dir.path(), true);
+        c1.dump.dump_dir = backup_root.path().to_string_lossy().into_owned();
+        let db1 = EmbeddedDatabase::with_config(c1).unwrap();
+        assert_eq!(db1.query("SELECT COUNT(*) FROM t", &[]).unwrap()[0].values[0], Value::Int8(100));
+        assert!(!v561_orphan.exists(), "v5.6.1 unreferenced leftover must be swept");
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes);
+        drop(db1);
+
+        // 2nd start + online physical & logical backup: legacy file still untouched.
+        let mut c2 = cfg(dir.path(), true);
+        c2.dump.dump_dir = backup_root.path().to_string_lossy().into_owned();
+        let db2 = EmbeddedDatabase::with_config(c2).unwrap();
+        assert_eq!(db2.query("SELECT COUNT(*) FROM t", &[]).unwrap()[0].values[0], Value::Int8(100));
+        let phys_opts = crate::storage::backup::OnlineBackupOptions {
+            format: "physical".to_string(),
+            compression: None,
+            with_settings: false,
+            with_branches: false,
+            history_since: None,
+            refresh_mvs_on_restore: false,
+            encrypt: None,
+            allow_plaintext: false,
+            passphrase: None,
+            external_cancel: None,
+            scheduled: false,
+        };
+        crate::storage::backup::execute_online_backup(&db2, "legacy_phys_ok", &phys_opts).unwrap();
+        let log_opts = crate::storage::backup::OnlineBackupOptions {
+            format: "logical".to_string(),
+            ..phys_opts
+        };
+        crate::storage::backup::execute_online_backup(&db2, "legacy_log_ok.heliodump", &log_opts).unwrap();
+        drop(db2);
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes);
     }
 }

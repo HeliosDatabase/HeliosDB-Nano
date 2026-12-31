@@ -36,7 +36,7 @@
           "name": "What does HeliosDB-Nano v5.6.1 fix?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "HeliosDB-Nano v5.6.1 contains two fixes on top of v5.6.0: (1) makes external SST bulk COPY (>= 16,384 rows) crash- and ENOSPC-atomic using mixed-transaction WriteBatch fallback and durable pending_sst intent recovery (affects v5.3.1-v5.6.0; v5.2.1 unaffected); and (2) fixes DISCARD ALL, DISCARD TEMP, and DISCARD TEMPORARY to drop session temporary tables, indexes, owned sequences, and cached plans with extended-query support and PostgreSQL 25001/25P02 transaction checks (verified affected on v5.2.1-v5.6.0)."
+            "text": "HeliosDB-Nano v5.6.1 contains two fixes on top of v5.6.0: (1) makes external SST bulk COPY (>= 16,384 rows) crash- and ENOSPC-atomic using mixed-transaction WriteBatch fallback, a new hdb_copy_sst_ staging prefix, and durable pending_sst intent recovery while preserving legacy hdb_bulk_*.sst files from v5.3.1-v5.6.0 with a startup warning (affects v5.3.1-v5.6.0; v5.2.1 unaffected); and (2) fixes DISCARD ALL, DISCARD TEMP, and DISCARD TEMPORARY to drop session temporary tables, indexes, owned sequences, and cached plans with extended-query support and PostgreSQL 25001/25P02 transaction checks (verified affected on v5.2.1-v5.6.0)."
           }
         }
       ]

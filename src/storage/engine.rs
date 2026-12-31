@@ -5793,6 +5793,7 @@ impl StorageEngine {
             OpenMode::ReadOnly | OpenMode::PhysicalSnapshot | OpenMode::PhysicalStandby { .. }
         ) {
             super::sst_bulk_copy::ensure_no_pending_sst_ingests(&db)?;
+            super::sst_bulk_copy::report_legacy_bulk_sst_files(&db_path);
         }
 
         let dict_manager = Arc::new(DictionaryManager::new());

@@ -52,6 +52,17 @@ pub fn pending_sst_key(id: &str) -> Vec<u8> {
     key
 }
 
+/// Prefix for staged external `.sst` files written by `v5.3.1`–`v5.6.0`.
+/// Never deleted automatically by `v5.6.1+`, because an unreferenced file may
+/// be the only surviving copy of rows from an interrupted bulk `COPY`.
+pub const LEGACY_BULK_SST_PREFIX: &str = "hdb_bulk_";
+
+/// Prefix for staged external `.sst` files written by `v5.6.1+`.
+/// Disjoint from [`LEGACY_BULK_SST_PREFIX`] so unreferenced `v5.6.1+` leftovers
+/// (written with `pending_sst:` intents) can be swept safely without touching
+/// legacy files from older releases.
+pub const STAGED_BULK_SST_PREFIX: &str = "hdb_copy_sst_";
+
 /// RAII guard for a staged external `.sst` file on the DB filesystem.
 #[derive(Debug)]
 pub struct SstTempFile {
@@ -61,7 +72,7 @@ pub struct SstTempFile {
 
 impl SstTempFile {
     pub fn new(stage_dir: &Path) -> Self {
-        let name = format!("hdb_bulk_{}.sst", uuid::Uuid::new_v4());
+        let name = format!("{STAGED_BULK_SST_PREFIX}{}.sst", uuid::Uuid::new_v4());
         Self {
             path: stage_dir.join(name),
             armed: true,
@@ -299,8 +310,10 @@ pub fn complete_pending_sst_cleanup(
 }
 
 fn validate_intent_filename(filename: &str) -> Result<()> {
+    let valid_prefix =
+        filename.starts_with(STAGED_BULK_SST_PREFIX) || filename.starts_with(LEGACY_BULK_SST_PREFIX);
     if filename.is_empty()
-        || !filename.starts_with("hdb_bulk_")
+        || !valid_prefix
         || !filename.ends_with(".sst")
         || filename.contains('/')
         || filename.contains('\\')
@@ -343,8 +356,105 @@ pub fn ensure_no_pending_sst_ingests(db: &rocksdb::DB) -> Result<()> {
     Ok(())
 }
 
+/// Inspect a preserved legacy `hdb_bulk_*.sst` file in a disposable tempdir without
+/// modifying or moving the original file. Returns `(table_names, row_count)`.
+pub fn inspect_legacy_bulk_sst(path: &Path) -> Result<(String, usize)> {
+    let scratch = tempfile::Builder::new()
+        .prefix("hdb-legacy-sst-inspect-")
+        .tempdir()
+        .map_err(|e| Error::storage(format!("Failed to create temp dir to inspect legacy SST: {e}")))?;
+    let scratch_sst = scratch.path().join("inspect.sst");
+    std::fs::copy(path, &scratch_sst)
+        .map_err(|e| Error::storage(format!("Failed to copy legacy SST {}: {e}", path.display())))?;
+    let scratch_db_dir = scratch.path().join("db");
+    let mut opts = rocksdb::Options::default();
+    opts.create_if_missing(true);
+    let rdb = rocksdb::DB::open(&opts, &scratch_db_dir)
+        .map_err(|e| Error::storage(format!("Failed to open temp DB to inspect legacy SST: {e}")))?;
+    let mut ingest_opts = rocksdb::IngestExternalFileOptions::default();
+    ingest_opts.set_move_files(false);
+    rdb.ingest_external_file_opts(&ingest_opts, vec![scratch_sst])
+        .map_err(|e| Error::storage(format!("Failed to read legacy SST {}: {e}", path.display())))?;
+
+    let mut read_opts = rocksdb::ReadOptions::default();
+    read_opts.set_total_order_seek(true);
+    let mut rows = 0usize;
+    let mut tables = std::collections::BTreeSet::new();
+    for item in rdb.iterator_opt(rocksdb::IteratorMode::Start, read_opts) {
+        let (k, _) =
+            item.map_err(|e| Error::storage(format!("Failed to iterate legacy SST {}: {e}", path.display())))?;
+        rows += 1;
+        if let Ok(key_str) = std::str::from_utf8(&k) {
+            if let Some(rest) = key_str.strip_prefix("data:") {
+                if let Some((tbl, _rid)) = rest.rsplit_once(':') {
+                    tables.insert(tbl.to_string());
+                }
+            }
+        }
+    }
+    let table_desc = if tables.is_empty() {
+        "unknown".to_string()
+    } else {
+        tables.into_iter().collect::<Vec<_>>().join(",")
+    };
+    Ok((table_desc, rows))
+}
+
+/// Detect and warn about any preserved legacy `hdb_bulk_*.sst` files from `v5.3.1`–`v5.6.0`.
+/// Never deletes, moves, or auto-ingests them.
+pub fn report_legacy_bulk_sst_files(stage_dir: &Path) -> Vec<(PathBuf, Option<(String, usize)>)> {
+    let mut found = Vec::new();
+    let Ok(rd) = std::fs::read_dir(stage_dir) else {
+        return found;
+    };
+    let mut paths: Vec<PathBuf> = rd
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with(LEGACY_BULK_SST_PREFIX) && name_str.ends_with(".sst") {
+                Some(entry.path())
+            } else {
+                None
+            }
+        })
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        match inspect_legacy_bulk_sst(&path) {
+            Ok((table_name, row_count)) => {
+                tracing::warn!(
+                    "Legacy bulk COPY SST file '{}' from HeliosDB-Nano v5.3.1-v5.6.0 found \
+                     (table='{}', rows={}); kept untouched and NOT auto-ingested. \
+                     Keep a backup of the data directory and verify table '{}' before reloading; \
+                     contact support@heliosdb.com for recovery assistance.",
+                    path.display(),
+                    table_name,
+                    row_count,
+                    table_name,
+                );
+                found.push((path, Some((table_name, row_count))));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Legacy bulk COPY SST file '{}' from HeliosDB-Nano v5.3.1-v5.6.0 found \
+                     (unreadable/incomplete SST, rows=0: {}); kept untouched and NOT auto-ingested. \
+                     Keep a backup of the data directory before reloading; \
+                     contact support@heliosdb.com for assistance.",
+                    path.display(),
+                    e,
+                );
+                found.push((path, None));
+            }
+        }
+    }
+    found
+}
+
 /// Complete any pending external SST bulk COPY ingests left by a crash or I/O error,
-/// then sweep unreferenced `hdb_bulk_*.sst` / `.ingest` files from `stage_dir`.
+/// sweep unreferenced `v5.6.1+` (`hdb_copy_sst_*.sst` / `.ingest`) leftovers, and warn
+/// about (without deleting or auto-ingesting) any legacy `v5.3.1`–`v5.6.0` `hdb_bulk_*.sst` files.
 pub fn recover_pending_sst_ingests(db: &rocksdb::DB, stage_dir: &Path, gate: &super::WriteGate) -> Result<usize> {
     let entries = collect_pending_sst_entries(db)?;
     let mut recovered = 0usize;
@@ -378,13 +488,14 @@ pub fn recover_pending_sst_ingests(db: &rocksdb::DB, stage_dir: &Path, gate: &su
         recovered += 1;
     }
 
-    // Sweep unreferenced leftover staged files only when zero pending_sst:* records remain.
+    // Sweep unreferenced v5.6.1+ staged files only when zero pending_sst:* records remain.
+    // Never delete legacy `hdb_bulk_*.sst` files from v5.3.1-v5.6.0.
     if collect_pending_sst_entries(db)?.is_empty() {
         if let Ok(rd) = std::fs::read_dir(stage_dir) {
             for entry in rd.flatten() {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if name_str.starts_with("hdb_bulk_")
+                if name_str.starts_with(STAGED_BULK_SST_PREFIX)
                     && (name_str.ends_with(".sst") || name_str.ends_with(".sst.ingest"))
                 {
                     let _ = std::fs::remove_file(entry.path());
@@ -392,6 +503,8 @@ pub fn recover_pending_sst_ingests(db: &rocksdb::DB, stage_dir: &Path, gate: &su
             }
         }
     }
+
+    report_legacy_bulk_sst_files(stage_dir);
 
     Ok(recovered)
 }
