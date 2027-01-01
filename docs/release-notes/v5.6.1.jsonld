@@ -18,7 +18,7 @@
     {
       "@type": "TechArticle",
       "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/release/nano-5.6.1/docs/release-notes/v5.6.1.md",
-      "headline": "HeliosDB-Nano 5.6.1 release notes: bulk COPY atomicity, DISCARD ALL/TEMP, recursive CTE, standby confirmation, MERGE BRANCH sequence, and RLS ownership fixes",
+      "headline": "HeliosDB-Nano 5.6.1 release notes: bulk COPY atomicity, DISCARD ALL/TEMP, recursive CTE, standby confirmation, MERGE BRANCH sequence, RLS ownership, and dependency security fixes",
       "datePublished": "2026-12-31",
       "about": {
         "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software"
@@ -36,7 +36,7 @@
           "name": "What does HeliosDB-Nano v5.6.1 fix?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "HeliosDB-Nano v5.6.1 contains six fixes on top of v5.6.0: (1) makes external SST bulk COPY (>= 16,384 rows) crash- and ENOSPC-atomic while preserving legacy hdb_bulk_*.sst files from v5.3.1-v5.6.0 with a startup warning; (2) fixes DISCARD ALL, DISCARD TEMP, and DISCARD TEMPORARY to drop session temporary tables, indexes, owned sequences, and cached plans (v5.2.1-v5.6.0); (3) fixes WITH RECURSIVE CTEs with three or more anchor terms so anchors are never repeated per iteration (v5.6.0); (4) reports synchronous/semi-synchronous standby confirmation failures across all PostgreSQL fast paths, COPY FROM STDIN, and MySQL wire DML (v5.0.0-v5.6.0); (5) advances identity row counters (after TRUNCATE ... RESTART IDENTITY) and owned SERIAL/IDENTITY backing sequences atomically on MERGE BRANCH (v5.6.0); and (6) makes the privilege catalog authoritative for row-level security table ownership (while preserving creator ownership for uncataloged trust-mode operator logins) so ownership transfers, role drops/recreations, and role renames take effect immediately without migration (v5.0.0-v5.6.0); trust-to-CREATE-ROLE upgrades use ALTER TABLE <table> OWNER TO <role>."
+            "text": "HeliosDB-Nano v5.6.1 contains seven fixes on top of v5.6.0: (1) makes external SST bulk COPY (>= 16,384 rows) crash- and ENOSPC-atomic while preserving legacy hdb_bulk_*.sst files from v5.3.1-v5.6.0 with a startup warning; (2) fixes DISCARD ALL, DISCARD TEMP, and DISCARD TEMPORARY to drop session temporary tables, indexes, owned sequences, and cached plans (v5.2.1-v5.6.0); (3) fixes WITH RECURSIVE CTEs with three or more anchor terms so anchors are never repeated per iteration (v5.6.0); (4) reports synchronous/semi-synchronous standby confirmation failures across all PostgreSQL fast paths, COPY FROM STDIN, and MySQL wire DML (v5.0.0-v5.6.0); (5) advances identity row counters (after TRUNCATE ... RESTART IDENTITY) and owned SERIAL/IDENTITY backing sequences atomically on MERGE BRANCH (v5.6.0); (6) makes the privilege catalog authoritative for row-level security table ownership (while preserving creator ownership for uncataloged trust-mode operator logins) so ownership transfers, role drops/recreations, and role renames take effect immediately without migration (v5.0.0-v5.6.0); trust-to-CREATE-ROLE upgrades use ALTER TABLE <table> OWNER TO <role>; and (7) updates two third-party packages (serde_json 1.0.157 and url 2.5.9 with form_urlencoded 1.2.3) for RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659, and RUSTSEC-2026-0592 (all earlier versions; a specially crafted JSON value from a user allowed to run queries can stop the server; upgrade, no workaround except allowing only trusted users)."
           }
         }
       ]
